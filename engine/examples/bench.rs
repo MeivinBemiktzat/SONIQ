@@ -1,0 +1,7 @@
+use soniq_engine::{engine::*, fx, inst::{self, Buf}}; use std::rc::Rc; use std::time::Instant;
+fn main() { let n = 480000; let sr = 48000.0; let x: Vec<f32> = (0..n).map(|i| (i as f32 * 0.03).sin() * 0.3).collect();
+    let run = |e: &mut Engine| { let (mut l, mut r) = ([0.0; 128], [0.0; 128]); let t = Instant::now(); for _ in 0..n / 128 { e.process(&[], &[], &mut l, &mut r); } t.elapsed().as_secs_f32() * 10.0 };
+    let mk = || { let mut e = Engine::new(sr); e.offline = true; e.bufs.insert(1, Rc::new(Buf { l: x.clone(), r: vec![], sr })); e.add_track(1, 0); e.tr(1).unwrap().clips = vec![Clip { start: 0, len: n as i64, buf: 1, rate: 1.0, gain: 1.0, ..Default::default() }]; e.play(0, 0); e };
+    let base = run(&mut mk()); println!("base clip+meters {base:.2}% of a core");
+    for (k, f) in fx::catalog().iter().enumerate() { let mut e = mk(); e.fx_sync(1, &[9.0, k as f64, 1.0, 0.0]); println!("fx {:10} {:.2}%", f.id, run(&mut e) - base); }
+    for k in inst::catalog() { if k.id == "sampler" { continue; } let mut e = Engine::new(sr); e.offline = true; e.add_track(1, 1); let t = e.tr(1).unwrap(); t.inst = inst::make(k.id, sr); t.ip = k.params.iter().map(|p| p.def).collect(); for i in 0..40 { for n in [48, 52, 55] { t.evs.push(Ev { t: i * 12000, n, v: 0.7 }); } for n in [48, 52, 55] { t.evs.push(Ev { t: i * 12000 + 11000, n, v: 0.0 }); } } e.play(0, 0); println!("inst {:8} {:.2}%", k.id, run(&mut e)); } }

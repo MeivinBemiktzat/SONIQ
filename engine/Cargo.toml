@@ -1,0 +1,8 @@
+[package]
+name = "soniq-engine"
+version = "1.0.0"
+edition = "2021"
+description = "SONIQ real-time audio engine: mixer graph, instruments, effects, offline processing"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
