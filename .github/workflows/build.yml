@@ -2,7 +2,6 @@ name: build
 on:
   push:
     branches: [main]
-    tags: ['v*']
     paths-ignore: ['**.md', 'docs/**']
   workflow_dispatch:
 permissions:
@@ -57,18 +56,26 @@ jobs:
           EXT: ${{ runner.os == 'Windows' && '.exe' || '' }}
       - uses: actions/upload-artifact@v4
         with: { name: 'SONIQ-${{ runner.os }}', path: out, compression-level: 0, if-no-files-found: error }
-  # a tag such as v0.1.0 becomes a release, once every system has passed its tests
+  # a new version number in host/Cargo.toml becomes a release, once every system has passed its tests
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.ref == 'refs/heads/main'
     needs: desktop
     runs-on: ubuntu-latest
+    concurrency: release
     permissions: { contents: write }
+    env: { GH_TOKEN: '${{ github.token }}' }
     steps:
       - uses: actions/checkout@v4
-      - name: the tag matches the program's version
-        run: test "$GITHUB_REF_NAME" = "v$(sed -n 's/^version = "\(.*\)"/\1/p' host/Cargo.toml | head -1)"
-      - uses: actions/download-artifact@v4
+      - id: v
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' host/Cargo.toml | head -1)
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          if gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '.[].tag_name' | grep -qx "v$v"; then echo "v$v is already published"; else echo "new=yes" >> "$GITHUB_OUTPUT"; fi
+      - if: steps.v.outputs.new
+        uses: actions/download-artifact@v4
         with: { pattern: SONIQ-*, path: dl, merge-multiple: true }
-      - run: cd dl && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
-      - run: gh release create "$GITHUB_REF_NAME" dl/* --verify-tag --title "SONIQ ${GITHUB_REF_NAME#v}" --notes-file "docs/releases/${GITHUB_REF_NAME#v}.md"
-        env: { GH_TOKEN: '${{ github.token }}' }
+      - if: steps.v.outputs.new
+        run: |
+          (cd dl && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          gh release create "v$V" dl/* --target "$GITHUB_SHA" --title "SONIQ $V" --notes-file "docs/releases/$V.md"
+        env: { V: '${{ steps.v.outputs.version }}' }
