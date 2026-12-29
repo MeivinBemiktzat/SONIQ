@@ -3,6 +3,7 @@ import { FX, INST, wasmBytes, pval } from './catalog';
 import { media, onMedia, SR, addMedia } from './media';
 import { S, track, nid, toast } from './store';
 import { b2s, s2b, barLen, clipEnd } from './time';
+import { zonesOf, libsOf, libBuf, isLibBuf, onLib, inUse, projectLibs, ensureLib, loading, failed } from './library';
 import type { Call, Project, Track, Id, Clip, Take } from './types';
 declare const __WORKLET__: string;
 
@@ -39,7 +40,10 @@ const routeCall = (t: Track): Call => ['track_route', [t.id, t.out, null], F(t.s
 const fxOf = (t: Track) => t.frozen ? [] : t.fx;
 const fxSync = (t: Track): Call => ['fx_sync', [t.id, null], F(fxOf(t).flatMap(f => [f.uid, FX.findIndex(k => k.id === f.type), f.on ? 1 : 0, f.sc])), 4];
 const fxPrm = (t: Track, f: Track['fx'][0]): Call => ['fx_params', [t.id, f.uid, null], F(FX.find(k => k.id === f.type)!.params.map(d => pval(d, f.params))), 1];
-const instCalls = (t: Track): Call[] => t.inst && !t.frozen ? [['track_inst', [t.id, INST.findIndex(k => k.id === t.inst!.type)], null, 1], ['inst_params', [t.id, null], F(INST.find(k => k.id === t.inst!.type)!.params.map(d => pval(d, t.inst!.params))), 1], ...(t.inst.type === 'sampler' ? [['inst_sample', [t.id, t.inst.sample || 0], null, 1] as Call] : [])] : [];
+function srcCalls(t: Track): Call[] { const i = t.inst!; if (i.type === 'sampler') return [['inst_sample', [t.id, i.sample || 0], null, 1]]; if (i.type !== 'multi') return []; const { bufs, zones } = zonesOf(i); return [['inst_sample', [t.id, bufs[0] || 0], null, 1], ...bufs.slice(1).map(b => ['inst_add_sample', [t.id, b], null, 1] as Call), ['inst_zones', [t.id, null], F(zones), 16]]; }
+const instPrm = (t: Track): Call => ['inst_params', [t.id, null], F(INST.find(k => k.id === t.inst!.type)!.params.map(d => pval(d, t.inst!.params))), 1];
+const instBufs = (t: Track): Id[] => t.inst ? [...(t.inst.sample ? [t.inst.sample] : []), ...Object.values(t.inst.pads || {}).filter((x): x is number => typeof x === 'number')] : [];
+const instCalls = (t: Track): Call[] => t.inst && !t.frozen ? [['track_inst', [t.id, INST.findIndex(k => k.id === t.inst!.type)], null, 1], instPrm(t), ...srcCalls(t)] : [];
 const tempoCall = (p: Project): Call => ['tempo_map', [null, p.num, p.den], F(p.tempo.flatMap(t => [smp(t.beat, p), t.beat, t.bpm])), 3];
 const loopCall = (p: Project): Call => ['set_loop', [p.loop.on ? 1 : 0, smp(p.loop.start, p), smp(p.loop.end, p)], null, 1];
 export function allCalls(p: Project): Call[] {
@@ -48,8 +52,8 @@ export function allCalls(p: Project): Call[] {
   for (const t of p.tracks) { o.push(mixCall(t, au.has(t.id)), ...instCalls(t), fxSync(t), ...fxOf(t).map(f => fxPrm(t, f)), ['track_clips', [t.id, null], F(clipsData(t, p)), 13], ['track_notes', [t.id, null], F(t.frozen ? [] : notesData(t, p)), 4]); if (t.id) o.push(routeCall(t)); o.push(...autoCalls(t, p)); }
   return o;
 }
-export const usedBufs = (p: Project) => [...new Set(p.tracks.flatMap(t => [...t.clips.filter(c => c.kind === 'audio').flatMap(c => [c.buf, ...(c.takes || []).map(k => k.buf)]), ...(t.inst?.sample ? [t.inst.sample] : []), ...(t.frozen ? [t.frozen.buf] : [])]))];
-export const heardBufs = (p: Project) => [...new Set(p.tracks.flatMap(t => t.frozen ? [t.frozen.buf] : [...t.clips.filter(c => c.kind === 'audio').map(c => c.buf), ...(t.inst?.sample ? [t.inst.sample] : [])]))];
+export const usedBufs = (p: Project) => [...new Set(p.tracks.flatMap(t => [...t.clips.filter(c => c.kind === 'audio').flatMap(c => [c.buf, ...(c.takes || []).map(k => k.buf)]), ...instBufs(t), ...(t.frozen ? [t.frozen.buf] : [])]))];
+export const heardBufs = (p: Project) => [...new Set(p.tracks.flatMap(t => t.frozen ? [t.frozen.buf] : [...t.clips.filter(c => c.kind === 'audio').map(c => c.buf), ...instBufs(t), ...libsOf(t.inst).map(libBuf)]))];
 function diff(a: Project, b: Project): Call[] {
   if (a.id !== b.id) return [...a.tracks.filter(t => t.id).map(t => ['track_del', [t.id], null, 1] as Call), ...allCalls(b)];
   const o: Call[] = []; const tm = a.tempo !== b.tempo || a.num !== b.num || a.den !== b.den; if (tm) o.push(tempoCall(b)); if (tm || a.loop !== b.loop) o.push(loopCall(b));
@@ -60,7 +64,7 @@ function diff(a: Project, b: Project): Call[] {
   const u1 = audibleSet(a), u2 = audibleSet(b);
   for (const t of b.tracks) { const x = fresh.has(t.id) ? null : A.get(t.id)!; if (x === t && !tm && u1.has(t.id) === u2.has(t.id)) continue; const fz = !x || x.frozen !== t.frozen;
     if (!x || x.vol !== t.vol || x.pan !== t.pan || x.mon !== t.mon || x.input !== t.input || x.autos !== t.autos || u1.has(t.id) !== u2.has(t.id)) o.push(mixCall(t, u2.has(t.id)));
-    if (t.inst && (fz || x!.inst !== t.inst || x!.autos !== t.autos)) o.push(...instCalls(t));
+    if (t.inst && (fz || x!.inst !== t.inst || x!.autos !== t.autos)) { const I = t.inst, X = x?.inst; const same = !fz && X && X.type === I.type && X.sample === I.sample && X.lib === I.lib && X.zones === I.zones && X.pads === I.pads; o.push(...(same ? [instPrm(t)] : instCalls(t))); }
     if (fz || x!.fx !== t.fx || x!.autos !== t.autos) { const X = new Map((x?.fx || []).map(f => [f.uid, f])); const shape = (z: Track) => fxOf(z).map(f => [f.uid, f.type, f.on, f.sc].join()).join('|'); if (fz || shape(x!) !== shape(t)) o.push(fxSync(t)); for (const f of fxOf(t)) if (fz || X.get(f.uid) !== f || x!.autos !== t.autos) o.push(fxPrm(t, f)); }
     if (fz || tm || x!.clips !== t.clips) { o.push(['track_clips', [t.id, null], F(clipsData(t, b)), 13]); if (t.kind === 'inst') o.push(['track_notes', [t.id, null], F(t.frozen ? [] : notesData(t, b)), 4]); }
     if (t.id && (!x || x.out !== t.out || x.sends !== t.sends || x.autos !== t.autos)) o.push(routeCall(t));
@@ -71,7 +75,13 @@ function diff(a: Project, b: Project): Call[] {
 const send = (calls: Call[]) => { if (node && calls.length) node.port.postMessage({ calls }); };
 export const call = (f: string, ...args: number[]) => send([[f, args, null, 1]]);
 function sendBuf(id: Id) { const m = media.get(id); if (!node || !m || sent.has(id)) return; sent.add(id); node.port.postMessage({ begin: id, n: m.ch[0].length, ch: m.ch.length, sr: m.sr }); const C = 1 << 18; m.ch.forEach((c, i) => { for (let k = 0; k < c.length; k += C) node!.port.postMessage({ chunk: c.slice(k, k + C), c: i }); }); node.port.postMessage({ end: id }); }
-S.onProject.push((a, b) => { if (!node) return; for (const id of heardBufs(b)) sendBuf(id); send(diff(a, b)); if (a.id !== b.id) { const keep = new Set(usedBufs(b)); for (const id of [...sent]) if (!keep.has(id)) { sent.delete(id); call('buf_free', id); } } });
+S.onProject.push((a, b) => { if (!node) return; for (const id of heardBufs(b)) sendBuf(id); send(diff(a, b)); const heard = new Set(heardBufs(b)), keep = a.id !== b.id ? new Set([...usedBufs(b), ...heard]) : null; if (keep || a.tracks !== b.tracks) for (const id of [...sent]) if (keep ? !keep.has(id) : isLibBuf(id) && !heard.has(id) && id !== previewing) { sent.delete(id); call('buf_free', id); } });
+// recordings are fetched as soon as a track needs them, and handed to the engine when they arrive
+let previewing: Id = 0; inUse.f = () => new Set([...heardBufs(S.p), previewing]);
+const pull = () => { for (const id of projectLibs(S.p)) if (!media.has(libBuf(id)) && !loading.has(id) && !failed.has(id)) ensureLib(id).catch(e => toast(e.message, 'err')); };
+S.onProject.push((a, b) => { if (a.id !== b.id) failed.clear(); if (a.tracks !== b.tracks) pull(); }); setTimeout(pull);
+export const retryLibs = () => { failed.clear(); pull(); S.notify(); };
+onLib.push((buf, id) => { if (node && media.has(buf)) { const ts = S.p.tracks.filter(t => !t.frozen && libsOf(t.inst).includes(id)); if (ts.length) { sendBuf(buf); send(ts.flatMap(srcCalls)); } } S.notify(); });
 
 // ── context ──
 export function ensure(): Promise<void> {
@@ -100,7 +110,7 @@ export async function play(fromBeat?: number) { await ensure(); const p = S.p; l
 export async function stop(rewind = false) { if (rec) return finishRec(); const at = now(); call('stop'); live.playing = false; live.cursor = rewind ? 0 : Math.max(0, S.ui.follow && !rewind ? at : live.cursor); S.notify(); }
 export function seek(beat: number) { live.cursor = Math.max(0, b2s(Math.max(0, beat))); if (rec) return; if (live.playing) play(beat); else { live.pos = live.cursor; call('seek', live.cursor * SR); } S.notify(); }
 export const setMetro = (on: boolean) => { S.set({ metro: on }); call('set_metro', on ? 0.5 : 0); };
-export async function preview(id: Id, off = 0, gain = 0.8) { await ensure(); sendBuf(id); call('preview', id, off, gain); }
+export async function preview(id: Id, off = 0, gain = 0.8) { await ensure(); if (previewing && previewing !== id && isLibBuf(previewing) && sent.has(previewing) && !heardBufs(S.p).includes(previewing)) { sent.delete(previewing); call('buf_free', previewing); } previewing = id; sendBuf(id); call('preview', id, off, gain); }
 export const stopPreview = () => call('preview', 0, 0, 0);
 export function setScope(id: Id) { if (live.scopeId !== id) { live.scopeId = id; call('set_scope', id); } }
 export async function liveNote(tid: Id, n: number, v: number) { if (v > 0) await ensure(); call('live_note', tid, n, v); if (v > 0) midiRec?.on(tid, n, v); else midiRec?.off(tid, n); }

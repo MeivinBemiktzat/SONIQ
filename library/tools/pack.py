@@ -5,6 +5,9 @@ from instruments import INST, KITS
 def main():
     m = lambda p: json.load(open(p)); want = [*INST, *KITS]
     ins = [m(f'{CACHE}/meta/i-{i}.json') for i in want if os.path.exists(f'{CACHE}/meta/i-{i}.json')]
+    # loudness match, measured through the engine with app/test/levels.mjs
+    lv = m(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'levels.json'))
+    for i in ins: i['params']['gain'] = lv.get(i['id'], -3)
     sn = sorted((m(p) for p in glob.glob(f'{CACHE}/meta/s-*.json')), key=lambda s: s['ord']); gr = m(f'{CACHE}/meta/grooves.json')
     used = {x['src'] for x in ins} | {x['src'] for x in sn} | {'groove'}
     src = {k: dict(name=v[0], author=v[1], license=v[2], url=v[3]) for k, v in SOURCES.items() if k in used}
