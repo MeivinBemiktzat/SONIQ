@@ -9,8 +9,8 @@ impl Store {
         Store { path, m: Mutex::new(m) }
     }
     pub fn ids(&self) -> Vec<String> { self.m.lock().unwrap().keys().cloned().collect() }
-    /// the key, only when the address belongs to the service it was entered for
-    pub fn for_url(&self, id: &str, url: &str) -> Option<String> { let m = self.m.lock().unwrap(); let (k, base) = m.get(id)?; let b = base.trim_end_matches('/'); (url == b || url.strip_prefix(b).is_some_and(|r| r.starts_with('/') || r.starts_with('?'))).then(|| k.clone()) }
+    /// the key, only for the server it was entered for (providers spread their API over /v1 and /v2)
+    pub fn for_url(&self, id: &str, url: &str) -> Option<String> { let m = self.m.lock().unwrap(); let (k, base) = m.get(id)?; (origin(url)? == origin(base)?).then(|| k.clone()) }
     pub fn set(&self, id: &str, key: &str, base: &str) -> Result<(), String> {
         if id.is_empty() || id.len() > 40 || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_') { return Err("מזהה ספק לא תקין".into()); }
         if key.chars().any(|c| c.is_control() || !c.is_ascii()) { return Err("המפתח מכיל תווים לא תקינים".into()); }
@@ -19,6 +19,8 @@ impl Store {
         let e = |e: std::io::Error| format!("שמירת המפתח נכשלה: {e}"); if let Some(d) = self.path.parent() { std::fs::create_dir_all(d).map_err(e)?; } let tmp = self.path.with_extension("tmp"); write_private(&tmp, serde_json::Value::Object(o).to_string().as_bytes()).map_err(e)?; std::fs::rename(&tmp, &self.path).map_err(e)
     }
 }
+/// scheme and authority, compared without letter case
+fn origin(url: &str) -> Option<String> { if url.contains('\\') { return None; } let (s, r) = url.split_once("://")?; let a = r.split(['/', '?', '#']).next()?; (!a.is_empty() && !a.contains('@')).then(|| format!("{s}://{a}").to_ascii_lowercase()) }
 #[cfg(unix)] fn write_private(p: &std::path::Path, b: &[u8]) -> std::io::Result<()> { use std::{io::Write, os::unix::fs::OpenOptionsExt}; std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(p)?.write_all(b) }
 #[cfg(not(unix))] fn write_private(p: &std::path::Path, b: &[u8]) -> std::io::Result<()> { std::fs::write(p, b) }
 #[cfg(not(windows))] fn seal(b: &[u8]) -> Option<Vec<u8>> { Some(b.to_vec()) }
@@ -33,6 +35,6 @@ impl Store {
 }
 #[cfg(test)] mod tests { use super::*;
     #[test] fn keys_only_reach_their_service() { let d = std::env::temp_dir().join(format!("soniq-test-{}", std::process::id())); let p = d.join("keys.json"); let s = Store::open(p.clone()); s.set("a", "sk-1", "https://api.a.com/v1").unwrap(); assert!(s.set("../x", "k", "https://a.com").is_err()); assert!(s.set("b", "k", "http://evil.com").is_err()); assert!(s.set("b", "k\r\nx: y", "https://b.com").is_err());
-        let s = Store::open(p); for (u, ok) in [("https://api.a.com/v1/chat", true), ("https://api.a.com/v1", true), ("https://api.a.com/v1evil", false), ("https://api.a.com.evil.com/v1/x", false), ("https://evil.com/?https://api.a.com/v1/", false)] { assert_eq!(s.for_url("a", u).is_some(), ok, "{u}"); }
+        let s = Store::open(p); for (u, ok) in [("https://api.a.com/v1/chat", true), ("https://api.a.com/v1", true), ("https://api.a.com/v2/voices", true), ("http://api.a.com/v1", false), ("https://api.a.com:8443/v1", false), ("https://api.a.com\\@evil.com/v1", false), ("https://api.a.com@evil.com/v1", false), ("https://api.a.com.evil.com/v1/x", false), ("https://evil.com/?https://api.a.com/v1/", false)] { assert_eq!(s.for_url("a", u).is_some(), ok, "{u}"); }
         s.set("a", "", "").unwrap(); assert!(s.ids().is_empty()); let _ = std::fs::remove_dir_all(d); }
 }

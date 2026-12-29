@@ -8,7 +8,7 @@ use ureq::tls::{RootCerts, TlsConfig};
 pub fn agent() -> ureq::Agent { ureq::Agent::new_with_config(ureq::Agent::config_builder().tls_config(TlsConfig::builder().root_certs(RootCerts::PlatformVerifier).build()).http_status_as_error(false).max_redirects(0).timeout_connect(Some(Duration::from_secs(20))).timeout_recv_response(Some(Duration::from_secs(600))).build()) }
 /// https anywhere; plain http only on this computer or the home network
 pub fn allowed(url: &str) -> bool {
-    if url.chars().any(|c| c.is_control() || c.is_whitespace()) { return false; } if let Some(r) = url.strip_prefix("https://") { let h = r.split(['/', '?', '#']).next().unwrap_or(""); return !h.is_empty() && !h.contains('@'); }
+    if url.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\') { return false; } if let Some(r) = url.strip_prefix("https://") { let h = r.split(['/', '?', '#']).next().unwrap_or(""); return !h.is_empty() && !h.contains('@'); }
     let Some(r) = url.strip_prefix("http://") else { return false }; let a = r.split(['/', '?', '#']).next().unwrap_or(""); if a.contains('@') { return false; } let h = if let Some(v6) = a.strip_prefix('[') { v6.split(']').next().unwrap_or("") } else { a.split(':').next().unwrap_or("") };
     h == "localhost" || h.parse::<std::net::Ipv4Addr>().is_ok_and(|i| i.is_loopback() || i.is_private()) || h.parse::<std::net::Ipv6Addr>().is_ok_and(|i| i.is_loopback())
 }

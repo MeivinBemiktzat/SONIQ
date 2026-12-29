@@ -4,3 +4,4 @@ app/dist/
 app/public/engine.wasm
 *.log
 dist/
+out/

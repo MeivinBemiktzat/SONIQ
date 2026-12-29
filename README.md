@@ -16,14 +16,11 @@
 - **סוכן AI**: Gemini, ‏OpenAI, ‏Anthropic, ‏OpenRouter, ‏Hugging Face, ‏Groq, ‏Mistral, ‏DeepSeek, ‏xAI, ‏ElevenLabs, וגם מודלים מקומיים דרך Ollama, LM Studio או כל שרת תואם. יש גם מפרש עברי מובנה שעובד ללא מפתח וללא רשת.
 - **ייצוא**: WAV‏, FLAC‏, MP3‏, MIDI וערוצים נפרדים.
 
-## הפעלה
+## התקנה
 
-הקובץ `soniq` (ב־Windows‏: `soniq.exe`) הוא יישום אחד ללא התקנה. הוא נפתח בחלון של Edge או Chrome ופועל רק במחשב שלך.
+מורידים את קובץ ההתקנה מ[המהדורה האחרונה](https://github.com/MeivinBemiktzat/SONIQ/releases/latest) ומפעילים. הוא מתקין את התוכנה ואת כל ספריית הצלילים, ללא הורדות נוספות וללא הרשאות מנהל.
 
-- אם התיקייה `library` נמצאת לידו, כל הצלילים זמינים ללא רשת.
-- אחרת, כל הקלטה יורדת מהמאגר הזה בשימוש הראשון ונשמרת במחשב.
-
-להורדה: [המהדורה האחרונה](https://github.com/MeivinBemiktzat/SONIQ/releases/latest), ל־Windows, ‏Linux ו־macOS.
+SONIQ נפתח בחלון של Edge או Chrome ופועל רק במחשב שלך. ב־Linux וב־macOS אפשר לבנות מהקוד, לפי ההוראות בהמשך.
 
 מפתחות API נשמרים במחשב בלבד. ב־Windows הם מוצפנים בחשבון המשתמש, והדף עצמו אינו רואה אותם.
 
@@ -61,6 +58,8 @@ cargo test --release && node app/test/run.mjs && node app/test/host.mjs
 | `engine` | מנוע האודיו ב־Rust. אותו קוד מנגן בזמן אמת ומייצא |
 | `app` | הממשק, מרשם הפקודות והסוכן |
 | `host` | היישום השולחני |
+| `installer` | תוכנית ההתקנה ל־Windows |
+| `branding` | הסמל |
 | `library` | ההקלטות, הקטלוג והכלים שבונים אותו |
 
 ## מקורות הצלילים

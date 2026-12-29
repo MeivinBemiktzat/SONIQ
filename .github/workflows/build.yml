@@ -4,6 +4,11 @@ on:
     branches: [main]
     paths-ignore: ['**.md', 'docs/**']
   workflow_dispatch:
+    inputs:
+      replace:
+        description: Replace the published release of the current version
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -40,22 +45,36 @@ jobs:
         run: |
           cp -r ../pw/node_modules app/node_modules
           node app/test/host.mjs
-      - name: package
+      - name: build the installer
+        if: runner.os == 'Windows'
+        shell: pwsh
         run: |
-          mkdir -p pack/SONIQ/library out
-          cp target/release/soniq$EXT pack/SONIQ/
-          cp -r library/i library/s library/CREDITS.md pack/SONIQ/library/
-          cd pack
-          if [ "$RUNNER_OS" = Windows ]; then
-            cp SONIQ/soniq.exe ../out/SONIQ-Windows.exe
-            7z a -tzip -mx=1 ../out/SONIQ-Windows-full.zip SONIQ > /dev/null
-          else
-            tar -czf ../out/SONIQ-$RUNNER_OS-full.tar.gz SONIQ
-          fi
-        env:
-          EXT: ${{ runner.os == 'Windows' && '.exe' || '' }}
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress | Out-Null }
+          $env:SONIQ_VERSION = (Select-String -Path host/Cargo.toml -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
+          & $iscc /Q installer/soniq.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Get-ChildItem out
+      - name: install it, run the installed program, uninstall it
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $setup = (Get-ChildItem out/SONIQ-Setup-*.exe).FullName
+          $p = Start-Process $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/TASKS=desktop','/LOG=install.log' -Wait -PassThru
+          if ($p.ExitCode) { Get-Content install.log -Tail 40; exit 1 }
+          $dir = "$env:LOCALAPPDATA\Programs\SONIQ"
+          $n = (Get-ChildItem "$dir\library" -Recurse -Filter *.opus).Count; $want = (Get-ChildItem library/i, library/s -Recurse -Filter *.opus).Count
+          Write-Host "installed recordings: $n of $want"; if ($n -ne $want) { exit 1 }
+          foreach ($d in 'Desktop', 'Programs') { if (-not (Test-Path (Join-Path ([Environment]::GetFolderPath($d)) 'SONIQ.lnk'))) { Write-Host "no shortcut in $d"; exit 1 } }
+          $env:SONIQ_BIN = "$dir\soniq.exe"; $env:SONIQ_LIB = 'own'
+          node app/test/host.mjs; if ($LASTEXITCODE) { exit 1 }
+          $u = Start-Process "$dir\unins000.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
+          for ($i = 0; $i -lt 30 -and (Test-Path "$dir\soniq.exe"); $i++) { Start-Sleep 1 }
+          if (Test-Path "$dir\library") { Write-Host 'left files behind'; exit 1 }
+          Write-Host 'installed, ran and removed'
       - uses: actions/upload-artifact@v4
-        with: { name: 'SONIQ-${{ runner.os }}', path: out, compression-level: 0, if-no-files-found: error }
+        if: runner.os == 'Windows'
+        with: { name: installer, path: out, compression-level: 0, if-no-files-found: error }
   # a new version number in host/Cargo.toml becomes a release, once every system has passed its tests
   release:
     if: github.ref == 'refs/heads/main'
@@ -67,15 +86,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - id: v
+        env: { REPLACE: '${{ inputs.replace }}' }
         run: |
           v=$(sed -n 's/^version = "\(.*\)"/\1/p' host/Cargo.toml | head -1)
           echo "version=$v" >> "$GITHUB_OUTPUT"
-          if gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '.[].tag_name' | grep -qx "v$v"; then echo "v$v is already published"; else echo "new=yes" >> "$GITHUB_OUTPUT"; fi
+          if gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '.[].tag_name' | grep -qx "v$v"; && [ "$REPLACE" != true ]; then echo "v$v is already published"; else echo "new=yes" >> "$GITHUB_OUTPUT"; fi
       - if: steps.v.outputs.new
         uses: actions/download-artifact@v4
-        with: { pattern: SONIQ-*, path: dl, merge-multiple: true }
+        with: { name: installer, path: dl }
       - if: steps.v.outputs.new
         run: |
-          (cd dl && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          test "$(ls dl)" = "SONIQ-Setup-$V.exe"
+          if gh release view "v$V" > /dev/null 2>&1; then gh release delete "v$V" --cleanup-tag --yes; sleep 5; fi
           gh release create "v$V" dl/* --target "$GITHUB_SHA" --title "SONIQ $V" --notes-file "docs/releases/$V.md"
         env: { V: '${{ steps.v.outputs.version }}' }
