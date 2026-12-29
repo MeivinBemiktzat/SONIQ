@@ -37,6 +37,7 @@ api! {
     fn track_inst(id: u32, kind: i32) { let e = &mut h().e; let sr = e.sr; let k = e.ink.get(kind.max(0) as usize).map(|k| (k.id, k.params.iter().map(|p| p.def).collect::<Vec<_>>())); if let (Some(t), Some((k, d))) = (e.tr(id), k) { if t.ik != kind { t.ik = kind; t.inst = inst::make(k, sr); t.ip = d; } } }
     fn inst_params(id: u32, n: usize) { let a = arr(n); if let Some(t) = h().e.tr(id) { for (d, s) in t.ip.iter_mut().zip(a) { *d = *s as f32; } } }
     fn inst_sample(id: u32, buf: u32) { let e = &mut h().e; let b = e.bufs.get(&buf).cloned(); if let Some(i) = e.tr(id).and_then(|t| t.inst.as_mut()) { i.sample(b); } }
+    fn inst_zones(id: u32, n: usize) { let a = arr(n * 15).to_vec(); if let Some(i) = h().e.tr(id).and_then(|t| t.inst.as_mut()) { i.zones(&a); } }
     fn live_note(id: u32, n: i32, v: f32) { if let Some(t) = h().e.tr(id) { let p = t.ip.clone(); if let Some(i) = &mut t.inst { if v > 0.0 { i.on(n, v, &p) } else { i.off(n) } t_wake(t); } } }
     fn fx_sync(id: u32, n: usize) { let a = arr(n * 4).to_vec(); h().e.fx_sync(id, &a); }
     fn fx_params(id: u32, uid: u32, n: usize) { let a = arr(n); if let Some(s) = h().e.tr(id).and_then(|t| t.fx.iter_mut().find(|s| s.uid == uid)) { for (d, s) in s.tgt.iter_mut().zip(a) { *d = *s as f32; } } }
