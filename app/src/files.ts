@@ -28,6 +28,8 @@ let timer: any = 0; S.onProject.push(() => { clearTimeout(timer); timer = setTim
 
 // ── saving to the user's disk ──
 let fileHandle: any = null;
+// the open file belongs to one project; another project must never be written over it
+S.onProject.push((a, b) => { if (a.id !== b.id) fileHandle = null; });
 export async function deliver(name: string, data: Uint8Array | Blob, mime = 'application/octet-stream', picker = true): Promise<boolean> {
   const blob = data instanceof Blob ? data : new Blob([data as any], { type: mime }); const w = window as any;
   if (w.claude?.use) { const d = await w.claude.use('downloads').catch(() => null); if (d) { try { await d.save({ filename: name, data: blob }); return true; } catch (e: any) { if (/cancel|dismiss|denied/i.test(String(e?.code || e))) return false; throw e; } } }

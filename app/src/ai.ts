@@ -2,6 +2,7 @@
 import { CMDS, run, schema, summary, type Cmd } from './commands';
 import { S } from './store';
 import { interpret } from './local';
+import { RINST } from './library';
 
 export interface Provider { id: string; name: string; kind: 'openai' | 'anthropic' | 'gemini' | 'eleven' | 'builtin' | 'claude'; base: string; model: string; local?: boolean; keyUrl?: string; note?: string; stt?: string; tts?: string; voices?: string[]; chat?: boolean }
 export const PROVIDERS: Provider[] = [
@@ -57,7 +58,9 @@ const SYSTEM = () => `אתה הסוכן של SONIQ, תחנת עבודה מקצו
 - אפשר להפעיל כמה כלים במקביל כשאין ביניהם תלות. אם כלי נכשל, קרא את השגיאה ותקן.
 - אל תמחק חומר שהמשתמש לא ביקש למחוק. כל הריצה שלך היא צעד ביטול אחד.
 - בסיום כתוב סיכום קצר ומדויק של מה שבוצע, בעברית פשוטה (או בשפת המשתמש), ובלי טבלאות.
-- במלודיה והרמוניה כתוב תווים מוזיקליים אמיתיים: מוטיב, חזרה ושונות, תווי אקורד על פעמות חזקות.`;
+- במלודיה והרמוניה כתוב תווים מוזיקליים אמיתיים: מוטיב, חזרה ושונות, תווי אקורד על פעמות חזקות.
+- לכלי נגינה ולתופים העדף הקלטות אמיתיות מהספרייה על פני סינתיסייזרים, אלא אם ביקשו צליל סינתטי. מזהי הכלים (לשימוש ב-track_add וב-inst_set): ${RINST.map(i => i.id + '=' + i.name).join(', ')}.
+- לאפקטים, אווירות, לופים וצלילי תוף בודדים חפש ב-lib_search והנח עם lib_add. לתופים אנושיים השתמש ב-lib_groove. מזהי צלילים לקוחים רק מתוצאות החיפוש.`;
 const fixArgs = (c: Cmd, a: any) => { if (typeof a === 'string') a = a ? JSON.parse(a) : {}; a = { ...(a || {}) }; for (const k in a) { const d = c.args[k]; if (a[k] === null || a[k] === '') { if (a[k] === null || d?.t !== 'str') delete a[k]; continue; } if (d && (d.t === 'obj' || d.t === 'arr') && typeof a[k] === 'string') { try { a[k] = JSON.parse(a[k]); } catch { if (d.t === 'arr') a[k] = [a[k]]; } } if (d && (d.t === 'num' || d.t === 'int') && typeof a[k] === 'string') a[k] = Number(a[k]); if (d?.t === 'bool' && typeof a[k] === 'string') a[k] = a[k] === 'true'; } return a; };
 const jparse = (s: string) => { try { return JSON.parse(s || '{}'); } catch { return {}; } };
 

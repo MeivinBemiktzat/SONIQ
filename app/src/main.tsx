@@ -16,4 +16,4 @@ const last = (() => { try { return localStorage.getItem('soniq.last'); } catch {
 if (last) openLocal(last).catch(() => { });
 addEventListener('beforeunload', e => { if (S.dirty || engine.live.recording) e.preventDefault(); });
 addEventListener('unhandledrejection', e => { if (e.reason?.name !== 'AbortError') { console.error(e.reason); toast(e.reason?.message || 'שגיאה לא צפויה', 'err'); } });
-const host = (window as any).__SONIQ_HOST__; if (host) setInterval(() => fetch('/api/ping', { headers: { 'x-soniq-token': host.token } }).catch(() => { }), 5000);
+const host = (window as any).__SONIQ_HOST__; if (host) { const ping = () => fetch('/api/ping', { headers: { 'x-soniq-token': host.token } }).catch(() => { }); ping(); setInterval(ping, 5000); addEventListener('pagehide', () => navigator.sendBeacon('/api/bye?' + host.token)); addEventListener('pageshow', ping); }
