@@ -1,2 +1,6 @@
 [target.wasm32-unknown-unknown]
 rustflags = ["-C", "target-feature=+simd128,+bulk-memory", "-C", "link-arg=--max-memory=4294967296"]
+
+# one self-contained program: no Visual C++ runtime needed on the user's computer
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
