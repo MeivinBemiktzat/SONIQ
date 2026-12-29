@@ -250,6 +250,8 @@ def build(id):
         z['lv'] = round(127 * z['li'] / z['ln']) + (z['li'] > 0); z['hv'] = round(127 * (z['li'] + 1) / z['ln'])
     layout(parts, zs, rule, id, name, cat, src, log=f'keys {keep[0]}-{keep[-1]} oct{oc:+d} {cents:+.0f}c match {len(near)}/{len(zs)}' + (f' ODD {bad[:4]}' if bad else ''))
 CHOKE = {42: 1, 44: 1, 46: 1}
+# percussion every kit must answer to; kits recorded without it borrow these takes
+AUX = {39: ST + r'Claps/Clap_', 54: ST + r'Tambourine 1/Tamb1_Hit', 56: ST + r'Cowbells/Cowbell1_Hit', 64: MB + r'Conga/Tumba_Hit', 70: ST + r'Shaker, Small/.*ShakerHighFaster_Down', 37: MB + r'Snare Drum, Modern 3/Snare4_rimshot', 45: MB + r'Tom 2/Stick/TomL_HitS'}
 def build_kit(id):
     name, src, rule, keys = KITS[id]; mics = rule.get('mics') or {'': 1}; parts, zones, miss = [], [], []; plan = []; fs = files(src)
     for k, (rx, opt) in sorted(keys.items()):
@@ -270,6 +272,16 @@ def build_kit(id):
         for f, g in fl: x[:len(raw[f])] += raw[f] * g
         x = trim(x, -46, -54); ml = 3.2 if k in (49, 51, 52, 53, 55, 57) else 2.2 if k in (46, 35) else 1.4; cut = len(x) > ml * SR; x = fade(x[:int(ml * SR)].copy(), ml * .6 if cut else .01); parts.append(x)
         zones.append(dict(k=k, lo=k, hi=k, root=k, lv=round(127 * vi / vn) + (vi > 0), hv=round(127 * (vi + 1) / vn), li=vi, ln=vn, ri=ri, rn=rn, choke=CHOKE.get(k, 0)))
+    top = max(np.abs(p).max() for p in parts); have = {z['k'] for z in zones}
+    for k, rx in AUX.items():
+        if k in have: continue
+        by = {}
+        for f in files('vcsl'):
+            if re.match(rx, f, re.I) and f.lower().endswith('.wav'): by.setdefault(tags(f.split('/')[-1])[0], []).append(f)
+        fs2 = sorted(by[sorted(by)[len(by) // 2]])[:2]
+        for ri, p in enumerate(get('vcsl', fs2)):
+            x = trim(load(p), -46, -54); x = fade(x[:int(1.4 * SR)].copy(), .01); parts.append(x * (.55 * top / np.abs(x).max())); zones.append(dict(k=k, lo=k, hi=k, root=k, lv=0, hv=127, li=0, ln=1, ri=ri, rn=len(fs2), choke=0))
+    miss = [k for k in miss if k not in AUX]
     layout(parts, zones, {'a': .5, 'r': 400}, id, name, 'ערכות תופים', src, True, f'keys {len({z["k"] for z in zones})}' + (f' MISSING {miss}' if miss else ''))
 if __name__ == '__main__':
     for i in sys.argv[1:] or [*INST, *KITS]:
