@@ -90,7 +90,7 @@ jobs:
         run: |
           v=$(sed -n 's/^version = "\(.*\)"/\1/p' host/Cargo.toml | head -1)
           echo "version=$v" >> "$GITHUB_OUTPUT"
-          if gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '.[].tag_name' | grep -qx "v$v"; && [ "$REPLACE" != true ]; then echo "v$v is already published"; else echo "new=yes" >> "$GITHUB_OUTPUT"; fi
+          if gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '.[].tag_name' | grep -qx "v$v" && [ "$REPLACE" != true ]; then echo "v$v is already published"; else echo "new=yes" >> "$GITHUB_OUTPUT"; fi
       - if: steps.v.outputs.new
         uses: actions/download-artifact@v4
         with: { name: installer, path: dl }
@@ -98,5 +98,9 @@ jobs:
         run: |
           test "$(ls dl)" = "SONIQ-Setup-$V.exe"
           if gh release view "v$V" > /dev/null 2>&1; then gh release delete "v$V" --cleanup-tag --yes; sleep 5; fi
-          gh release create "v$V" dl/* --target "$GITHUB_SHA" --title "SONIQ $V" --notes-file "docs/releases/$V.md"
+          for i in 1 2 3; do
+            gh release create "v$V" dl/* --target "$GITHUB_SHA" --title "SONIQ $V" --notes-file "docs/releases/$V.md" && exit 0
+            sleep 20
+          done
+          exit 1
         env: { V: '${{ steps.v.outputs.version }}' }
