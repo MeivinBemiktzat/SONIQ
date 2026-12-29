@@ -28,7 +28,7 @@ api! {
     // graph
     fn track_add(id: u32, kind: u32) { h().e.add_track(id, kind as u8); }
     fn track_del(id: u32) { h().e.del_track(id); }
-    fn track_mix(id: u32, vol: f32, pan: f32, audible: u32, mon: u32) { if let Some(t) = h().e.tr(id) { t.vol = vol; t.pan = pan; t.audible = audible > 0; t.mon = mon > 0; } }
+    fn track_mix(id: u32, vol: f32, pan: f32, audible: u32, mon: u32) { if let Some(t) = h().e.tr(id) { t.vol = vol; t.pan = pan; t.audible = audible > 0; t.mon = mon as u8; } }
     fn track_route(id: u32, out: u32, n: usize) { let a = arr(n * 3); if let Some(t) = h().e.tr(id) { t.out = out; let mut old = std::mem::take(&mut t.sends);
         for c in a.chunks(3) { let d = c[0] as u32; let mut s = match old.iter().position(|s| s.dest == d) { Some(i) => old.swap_remove(i), None => mk_send(d) }; s.db = c[1] as f32; s.pre = c[2] > 0.5; t.sends.push(s); } } h().e.relink(); }
     fn track_clips(id: u32, n: usize) { let a = arr(n * 13); if let Some(t) = h().e.tr(id) { t.clips = a.chunks(13).map(|c| Clip { start: c[0] as i64, len: c[1] as i64, buf: c[2] as u32, off: c[3], rate: c[4], gain: c[5] as f32, fin: c[6] as i64, fout: c[7] as i64, cin: c[8] as u8, cout: c[9] as u8, rev: c[10] > 0.5, lp: c[11], pan: c[12] as f32 }).collect(); } }

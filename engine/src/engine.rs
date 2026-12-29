@@ -32,10 +32,11 @@ pub fn mk_send(dest: u32) -> Send { Send { dest, db: -90.0, pre: false, cur: 0.0
 pub fn t_wake(t: &mut Track) { t.quiet = 0; }
 pub struct Track {
     pub id: u32, pub kind: u8, pub vol: f32, pub pan: f32, pub audible: bool, pub out: u32, pub sends: Vec<Send>, pub clips: Vec<Clip>, pub evs: Vec<Ev>, pub fx: Vec<Slot>,
-    pub inst: Option<Box<dyn Inst>>, pub ik: i32, pub ip: Vec<f32>, pub autos: Vec<Auto>, pub mon: bool, pub avol: Option<f32>, pub apan: Option<f32>,
+    pub inst: Option<Box<dyn Inst>>, pub ik: i32, pub ip: Vec<f32>, pub autos: Vec<Auto>, /// 0 off, 1 stereo, 2 left input, 3 right input
+    pub mon: u8, pub avol: Option<f32>, pub apan: Option<f32>,
     inl: B, inr: B, ol: B, or: B, gl: f32, gr: f32, link: Link, lat_in: usize, lat_out: usize, pub pk: [f32; 2], quiet: usize, fresh: bool,
 }
-impl Track { fn new(id: u32, kind: u8) -> Self { Track { id, kind, vol: 0.0, pan: 0.0, audible: true, out: 0, sends: vec![], clips: vec![], evs: vec![], fx: vec![], inst: None, ik: -1, ip: vec![], autos: vec![], mon: false, avol: None, apan: None,
+impl Track { fn new(id: u32, kind: u8) -> Self { Track { id, kind, vol: 0.0, pan: 0.0, audible: true, out: 0, sends: vec![], clips: vec![], evs: vec![], fx: vec![], inst: None, ik: -1, ip: vec![], autos: vec![], mon: 0, avol: None, apan: None,
     inl: [0.0; BLK], inr: [0.0; BLK], ol: [0.0; BLK], or: [0.0; BLK], gl: 0.0, gr: 0.0, link: Link::default(), lat_in: 0, lat_out: 0, pk: [0.0; 2], quiet: 0, fresh: true } } }
 
 pub struct Engine {
@@ -113,7 +114,7 @@ impl Engine {
                     3 => if let Some(s) = t.fx.iter_mut().find(|s| s.uid == a.uid) { if let Some(q) = s.tgt.get_mut(a.param) { *q = v; } }, _ => if let Some(q) = t.ip.get_mut(a.param) { *q = v; } } }
             if t.kind == 0 {
                 if live { for c in &t.clips { if c.start < pos + n as i64 && c.start + c.len > pos { if let Some(b) = self.bufs.get(&c.buf) { render_clip(c, b, sr, pos, n, &mut l, &mut r); } } } }
-                if t.mon && !il.is_empty() { for k in 0..n { l[k] += il[k]; r[k] += ir[k]; } }
+                if t.mon > 0 && !il.is_empty() { let (a, b) = match t.mon { 2 => (il, il), 3 => (ir, ir), _ => (il, ir) }; for k in 0..n { l[k] += a[k]; r[k] += b[k]; } }
             } else if t.kind == 1 { if let Some(ins) = &mut t.inst {
                 let mut at = 0usize;
                 if live { let mut e = t.evs.partition_point(|e| e.t < pos); while e < t.evs.len() && t.evs[e].t < pos + n as i64 { let ev = t.evs[e]; let o = (ev.t - pos) as usize;
