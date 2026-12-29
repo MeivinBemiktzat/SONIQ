@@ -13,8 +13,10 @@ const HTML: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../app/dis
 const PORT: u16 = 47611;
 /// Hidden windows are throttled to about one timer a minute, so silence must last longer than that.
 const SILENCE: u64 = 180;
+/// After a window closes, another window that is open in the background has this long to report itself.
+const LINGER: u64 = 75;
 
-pub struct App { token: String, port: u16, html: String, start: Instant, last: AtomicU64, pub keys: keys::Store, pub lib: library::Library, pub net: ureq::Agent }
+pub struct App { token: String, port: u16, html: String, start: Instant, last: AtomicU64, quit: AtomicU64, linger: u64, pub keys: keys::Store, pub lib: library::Library, pub net: ureq::Agent }
 
 pub fn header(k: &str, v: &str) -> Header { Header::from_bytes(k.as_bytes(), v.as_bytes()).expect("header") }
 type Body = Box<dyn Read + Send>;
@@ -39,12 +41,12 @@ fn route(app: &App, r: &mut Request) -> Reply {
         (Method::Get, "/api/hello") => return reply(200, "text/plain", b"soniq".to_vec()),
         (Method::Get, p) if p.starts_with("/lib/") => return match app.lib.get(&app.net, &p[5..]) { Ok(b) => { let mut x = reply(200, "audio/ogg", b); x.add_header(header("Cache-Control", "no-store")); x } Err((s, m)) => fail(s, &m) },
         // sent while the window closes, when headers can no longer be set
-        (Method::Post, "/api/bye") if same(query, &app.token) => { app.last.store(app.start.elapsed().as_secs().saturating_sub(SILENCE - 6), Relaxed); return json(200, serde_json::json!({})); }
+        (Method::Post, "/api/bye") if same(query, &app.token) => { app.quit.store(app.start.elapsed().as_secs() + app.linger, Relaxed); return json(200, serde_json::json!({})); }
         _ => {}
     }
     if !field(r, "x-soniq-token").is_some_and(|t| same(t, &app.token)) { return fail(403, "token"); }
     match (r.method().clone(), path) {
-        (Method::Get, "/api/ping") => { app.last.store(app.start.elapsed().as_secs().max(1), Relaxed); json(200, serde_json::json!({ "ok": true, "keys": app.keys.ids(), "library": app.lib.local() })) }
+        (Method::Get, "/api/ping") => { app.last.store(app.start.elapsed().as_secs().max(1), Relaxed); app.quit.store(0, Relaxed); json(200, serde_json::json!({ "ok": true, "keys": app.keys.ids(), "library": app.lib.local() })) }
         (Method::Post, "/api/key") => match body(r, 65536).and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).map_err(|e| e.to_string())).and_then(|v| { let g = |k: &str| v[k].as_str().unwrap_or("").trim().to_string(); app.keys.set(&g("id"), &g("key"), &g("base")) }) { Ok(()) => json(200, serde_json::json!({ "ok": true })), Err(e) => fail(400, &e) },
         (Method::Post, "/proxy") => proxy::forward(app, r).unwrap_or_else(|(s, m)| fail(s, &m)),
         _ => fail(404, "not found"),
@@ -77,9 +79,9 @@ fn main() {
     let Some((server, port)) = found else { alert("לא נמצאה כתובת פנויה להפעלת SONIQ במחשב זה."); return };
     let mut raw = [0u8; 24]; getrandom::fill(&mut raw).expect("random"); let token: String = raw.iter().map(|b| format!("{b:02x}")).collect();
     let html = HTML.replacen("<!--HOST-->", &format!("<script>window.__SONIQ_HOST__={{token:\"{token}\"}}</script>"), 1);
-    let app = Arc::new(App { html, port, start: Instant::now(), last: AtomicU64::new(0), keys: keys::Store::open(data_dir().join("keys.json")), lib: library::Library::new(HTML, opt("--library").map(PathBuf::from)), net, token });
+    let app = Arc::new(App { html, port, start: Instant::now(), last: AtomicU64::new(0), quit: AtomicU64::new(0), linger: opt("--linger").and_then(|s| s.parse().ok()).unwrap_or(LINGER), keys: keys::Store::open(data_dir().join("keys.json")), lib: library::Library::new(HTML, opt("--library").map(PathBuf::from)), net, token });
     let server = Arc::new(server); let url = format!("http://127.0.0.1:{port}/"); println!("SONIQ {url}");
     for _ in 0..12 { let (s, a) = (server.clone(), app.clone()); std::thread::spawn(move || while let Ok(mut r) = s.recv() { let x = route(&a, &mut r); let _ = r.respond(x); }); }
     if !quiet { open_window(&url); }
-    loop { std::thread::sleep(Duration::from_secs(1)); let (now, last) = (app.start.elapsed().as_secs(), app.last.load(Relaxed)); if if last == 0 { now > 600 } else { now > last + SILENCE } { return; } }
+    loop { std::thread::sleep(Duration::from_secs(1)); let (now, last, quit) = (app.start.elapsed().as_secs(), app.last.load(Relaxed), app.quit.load(Relaxed)); if quit > 0 && now >= quit { return; } if if last == 0 { now > 600 } else { now > last + SILENCE } { return; } }
 }

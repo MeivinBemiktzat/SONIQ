@@ -1,0 +1,46 @@
+name: build
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+    paths-ignore: ['**.md', 'docs/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  page:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - run: rustup update stable && rustup default stable && rustup target add wasm32-unknown-unknown
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm ci && npm run wasm && npm run check && npm run build
+        working-directory: app
+      - run: cargo test --release -p soniq-engine -- --skip realtime_headroom
+      - uses: actions/upload-artifact@v4
+        with: { name: page, path: app/dist/index.html }
+  desktop:
+    needs: page
+    strategy:
+      fail-fast: false
+      matrix: { os: [windows-latest, ubuntu-latest, macos-latest] }
+    runs-on: ${{ matrix.os }}
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable
+      - uses: actions/download-artifact@v4
+        with: { name: page, path: app/dist }
+      - run: cargo test -p soniq && cargo build --release -p soniq
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: mkdir -p ../pw && cd ../pw && npm init -y >/dev/null && npm i playwright && npx playwright install --with-deps chromium-headless-shell
+      - name: run the program with a real browser
+        run: |
+          cp -r ../pw/node_modules app/node_modules
+          node app/test/host.mjs
+      - run: mkdir -p pack/SONIQ && cp target/release/soniq* pack/SONIQ/ && rm -f pack/SONIQ/*.d pack/SONIQ/*.pdb && mkdir pack/SONIQ/library && cp -r library/i library/s library/CREDITS.md pack/SONIQ/library/
+      - uses: actions/upload-artifact@v4
+        with: { name: 'SONIQ-${{ runner.os }}', path: pack, compression-level: 1 }

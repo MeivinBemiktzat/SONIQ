@@ -1,5 +1,5 @@
 import { execSync } from 'node:child_process'; import { build } from 'esbuild'; import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
-const dir = new URL('.', import.meta.url).pathname; process.chdir(dir);
+import { fileURLToPath } from 'node:url'; process.chdir(fileURLToPath(new URL('.', import.meta.url)));
 const wasm = readFileSync('../target/wasm32-unknown-unknown/release/soniq_engine.wasm').toString('base64');
 const js = async (entry, define = {}) => (await build({ entryPoints: [entry], bundle: true, write: false, minify: true, format: 'iife', target: 'es2022', charset: 'utf8', jsx: 'automatic', jsxImportSource: 'preact', loader: { '.woff2': 'dataurl' }, define })).outputFiles[0].text;
 const worklet = await js('src/worklet.ts'), worker = await js('src/worker.ts');
