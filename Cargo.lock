@@ -545,7 +545,7 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "soniq"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.3.4",
@@ -558,7 +558,7 @@ dependencies = [
 
 [[package]]
 name = "soniq-engine"
-version = "1.0.0"
+version = "0.1.0"
 
 [[package]]
 name = "subtle"

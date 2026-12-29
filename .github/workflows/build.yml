@@ -41,6 +41,34 @@ jobs:
         run: |
           cp -r ../pw/node_modules app/node_modules
           node app/test/host.mjs
-      - run: mkdir -p pack/SONIQ && cp target/release/soniq* pack/SONIQ/ && rm -f pack/SONIQ/*.d pack/SONIQ/*.pdb && mkdir pack/SONIQ/library && cp -r library/i library/s library/CREDITS.md pack/SONIQ/library/
+      - name: package
+        run: |
+          mkdir -p pack/SONIQ/library out
+          cp target/release/soniq$EXT pack/SONIQ/
+          cp -r library/i library/s library/CREDITS.md pack/SONIQ/library/
+          cd pack
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp SONIQ/soniq.exe ../out/SONIQ-Windows.exe
+            7z a -tzip -mx=1 ../out/SONIQ-Windows-full.zip SONIQ > /dev/null
+          else
+            tar -czf ../out/SONIQ-$RUNNER_OS-full.tar.gz SONIQ
+          fi
+        env:
+          EXT: ${{ runner.os == 'Windows' && '.exe' || '' }}
       - uses: actions/upload-artifact@v4
-        with: { name: 'SONIQ-${{ runner.os }}', path: pack, compression-level: 1 }
+        with: { name: 'SONIQ-${{ runner.os }}', path: out, compression-level: 0, if-no-files-found: error }
+  # a tag such as v0.1.0 becomes a release, once every system has passed its tests
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: desktop
+    runs-on: ubuntu-latest
+    permissions: { contents: write }
+    steps:
+      - uses: actions/checkout@v4
+      - name: the tag matches the program's version
+        run: test "$GITHUB_REF_NAME" = "v$(sed -n 's/^version = "\(.*\)"/\1/p' host/Cargo.toml | head -1)"
+      - uses: actions/download-artifact@v4
+        with: { pattern: SONIQ-*, path: dl, merge-multiple: true }
+      - run: cd dl && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - run: gh release create "$GITHUB_REF_NAME" dl/* --verify-tag --title "SONIQ ${GITHUB_REF_NAME#v}" --notes-file "docs/releases/${GITHUB_REF_NAME#v}.md"
+        env: { GH_TOKEN: '${{ github.token }}' }
