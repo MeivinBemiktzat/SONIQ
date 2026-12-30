@@ -1,8 +1,10 @@
 // Provider adapters and the studio agent. The agent has no private powers: it runs registry commands, like the UI.
-import { CMDS, run, schema, summary, type Cmd } from './commands';
+import { CMDS, run, schema, summary, register as def, type Cmd } from './commands';
 import { S } from './store';
 import { interpret } from './local';
 import { RINST } from './library';
+import { recall, saveTalk, loadTalk, dropTalk, type Plan } from './mind';
+import { earOf } from './ear';
 
 export interface Provider { id: string; name: string; kind: 'openai' | 'anthropic' | 'gemini' | 'eleven' | 'builtin' | 'claude'; base: string; model: string; local?: boolean; keyUrl?: string; note?: string; stt?: string; tts?: string; voices?: string[]; chat?: boolean }
 export const PROVIDERS: Provider[] = [
@@ -22,37 +24,47 @@ export const PROVIDERS: Provider[] = [
   { id: 'lmstudio', name: 'LM Studio (מקומי)', kind: 'openai', base: 'http://localhost:1234/v1', model: 'local-model', local: true },
   { id: 'custom', name: 'שרת מותאם (תואם OpenAI)', kind: 'openai', base: 'http://localhost:8000/v1', model: '', local: true, stt: 'whisper-1', tts: 'tts-1', voices: [], note: 'llama.cpp, vLLM, LocalAI, whisper server ועוד' }];
 
-export interface Cfg { active: string; stt: string; tts: string; confirm: boolean; p: Record<string, { model?: string; base?: string; key?: string; hasKey?: boolean; sttModel?: string; ttsModel?: string; voice?: string }> }
+export interface Cfg { active: string; stt: string; tts: string; confirm: boolean; /** provider that listens: '' = automatic, 'off' = never send audio */ ear: string; /** depth of reasoning */ think: string; p: Record<string, { model?: string; base?: string; key?: string; hasKey?: boolean; sttModel?: string; ttsModel?: string; voice?: string }> }
 const host = (globalThis as any).__SONIQ_HOST__ as { token: string } | undefined; export const isHost = !!host;
-export const cfg: Cfg = { active: 'builtin', stt: '', tts: '', confirm: false, p: {}, ...(() => { try { return JSON.parse(localStorage.getItem('soniq.ai') || '{}'); } catch { return {}; } })() };
+export const cfg: Cfg = { active: 'builtin', stt: '', tts: '', confirm: false, ear: '', think: 'high', p: {}, ...(() => { try { return JSON.parse(localStorage.getItem('soniq.ai') || '{}'); } catch { return {}; } })() };
 export const saveCfg = () => { try { localStorage.setItem('soniq.ai', JSON.stringify(cfg)); } catch { } S.notify(); };
 export const conf = (id: string) => { const d = PROVIDERS.find(p => p.id === id)!, c = cfg.p[id] || {}; return { ...d, model: c.model || d.model, base: (c.base || d.base).replace(/\/+$/, ''), stt: c.sttModel || d.stt, tts: c.ttsModel || d.tts, voice: c.voice || d.voices?.[0] || '', key: c.key || '', ready: d.kind === 'builtin' || d.kind === 'claude' || !!d.local || !!c.key || !!c.hasKey }; };
 const hostApi = (path: string, body?: any) => fetch(path, { method: body ? 'POST' : 'GET', headers: { 'x-soniq-token': host!.token, 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
 /** On the desktop host the key goes to a file only the host reads; in a plain browser it stays in this browser's storage. */
 export async function setKey(id: string, key: string) { const c = cfg.p[id] ||= {}; if (isHost) { const r = await hostApi('/api/key', { id, key, base: conf(id).base }); if (!r.ok) throw new Error('שמירת המפתח נכשלה'); delete c.key; c.hasKey = !!key; } else { c.key = key || undefined; } saveCfg(); }
 const auth = (id: string) => isHost ? (cfg.p[id]?.hasKey ? `{{key:${id}}}` : '') : cfg.p[id]?.key || '';
-const errText: Record<number, string> = { 401: 'מפתח ה-API שגוי או חסר', 402: 'אין יתרה בחשבון הספק', 403: 'לספק אין הרשאה לפעולה זו', 404: 'המודל או הכתובת לא נמצאו', 429: 'חריגה ממכסת הבקשות, יש לנסות שוב בעוד רגע', 529: 'הספק עמוס כרגע' };
-export async function http(url: string, o: { method?: string; headers?: Record<string, string>; body?: any; signal?: AbortSignal }): Promise<Response> {
+const errText: Record<number, string> = { 401: 'מפתח ה-API שגוי או חסר', 402: 'אין יתרה בחשבון הספק', 403: 'לספק אין הרשאה לפעולה זו', 404: 'המודל או הכתובת לא נמצאו', 429: 'חריגה ממכסת הבקשות, יש לנסות שוב בעוד רגע', 503: 'הספק עמוס כרגע', 529: 'הספק עמוס כרגע' };
+const pause = (ms: number, signal?: AbortSignal) => new Promise<void>((ok, no) => { const stop = () => { clearTimeout(t); no(Object.assign(new Error('abort'), { name: 'AbortError' })); }; const t = setTimeout(() => { signal?.removeEventListener('abort', stop); ok(); }, ms); if (signal?.aborted) stop(); else signal?.addEventListener('abort', stop, { once: true }); });
+export const patience = { unit: 1000 };
+/** a busy provider or a dropped connection is tried again, up to `tries` times, with growing waits */
+export async function http(url: string, o: { method?: string; headers?: Record<string, string>; body?: any; signal?: AbortSignal; tries?: number }): Promise<Response> {
+  for (let k = 1; ; k++) { try { const r = await once1(url, o); if (chat.wait) { chat.wait = ''; S.notify(); } return r; } catch (e: any) {
+    const soon = [408, 429, 500, 502, 503, 504, 529].includes(e.status) || e.net; if (e.name === 'AbortError' || !soon || k >= (o.tries || 1) || /PerDay|per day|insufficient_quota|billing|credit balance/i.test(e.raw || '')) { chat.wait = ''; throw e; }
+    const ask = +(/"retryDelay":\s*"([\d.]+)s/.exec(e.raw || '')?.[1] || 0), sec = Math.min(90, Math.max(ask + 1, [2, 5, 10, 20, 30, 45, 60][Math.min(6, k - 1)])); chat.wait = `${e.net ? 'החיבור נותק' : 'הספק עמוס'}, מנסה שוב אוטומטית (ניסיון ${k + 1} מתוך ${o.tries})`; S.notify(); await pause(sec * patience.unit, o.signal); } }
+}
+async function once1(url: string, o: { method?: string; headers?: Record<string, string>; body?: any; signal?: AbortSignal }): Promise<Response> {
   let r: Response; try { r = isHost ? await fetch('/proxy', { method: 'POST', signal: o.signal, headers: { 'x-soniq-token': host!.token, 'x-soniq-target': url, 'x-soniq-method': o.method || 'POST', 'x-soniq-headers': btoa(unescape(encodeURIComponent(JSON.stringify(o.headers || {})))) }, body: o.body instanceof FormData ? await formBytes(o) : o.body }) : await fetch(url, { method: o.method || 'POST', headers: o.headers, body: o.body, signal: o.signal }); }
-  catch (e: any) { if (e.name === 'AbortError') throw e; throw new Error(/localhost|127\.0/.test(url) ? 'השרת המקומי אינו זמין. יש לוודא שהוא פועל ומאפשר גישה מהדפדפן' : 'החיבור לספק נכשל. ייתכן שהרשת או הדפדפן חוסמים גישה ישירה; היישום השולחני עוקף זאת'); }
+  catch (e: any) { if (e.name === 'AbortError') throw e; const loc = /localhost|127\.0/.test(url); throw Object.assign(new Error(loc ? 'השרת המקומי אינו זמין. יש לוודא שהוא פועל ומאפשר גישה מהדפדפן' : 'החיבור לספק נכשל. ייתכן שהרשת או הדפדפן חוסמים גישה ישירה; היישום השולחני עוקף זאת'), { net: !loc }); }
   if (!r.ok) { const t = await r.text().catch(() => ''); let m = t; try { const j = JSON.parse(t); m = j.error?.message || j.error || j.message || j.detail?.message || t; } catch { } const e: any = new Error(`${errText[r.status] || 'שגיאת ספק ' + r.status}${m ? ': ' + String(typeof m === 'string' ? m : JSON.stringify(m)).slice(0, 240) : ''}`); e.status = r.status; e.raw = t; throw e; } return r;
 }
 async function formBytes(o: any) { const r = new Response(o.body); o.headers = { ...(o.headers || {}), 'content-type': r.headers.get('content-type')! }; return r.arrayBuffer(); }
 export const hdr = (id: string, json = true): Record<string, string> => { const c = conf(id), k = auth(id); const h: any = json ? { 'content-type': 'application/json' } : {}; if (c.kind === 'openai' && k) h.authorization = 'Bearer ' + k; if (c.kind === 'gemini') h['x-goog-api-key'] = k; if (c.kind === 'eleven') h['xi-api-key'] = k; if (c.kind === 'anthropic') { h['x-api-key'] = k; h['anthropic-version'] = '2023-06-01'; h['anthropic-dangerous-direct-browser-access'] = 'true'; } return h; };
-export interface Models { chat: string[]; stt: string[]; tts: string[] }
+export interface Models { chat: string[]; stt: string[]; tts: string[]; /** everything the provider lists */ all: string[] }
 export interface Voice { id: string; name: string; info?: string; preview?: string; /** the provider lists it as made for the chosen model */ fit?: boolean }
 const J = async (id: string, url: string) => (await http(url, { method: 'GET', headers: hdr(id, false) })).json();
 const memo = new Map<string, Promise<any>>(); const once = <T,>(k: string, f: () => Promise<T>, fresh = false): Promise<T> => { if (fresh) memo.delete(k); let p = memo.get(k); if (!p) { p = f(); memo.set(k, p); p.catch(() => { if (memo.get(k) === p) memo.delete(k); }); } return p; };
 const who = (id: string) => { const c = conf(id); return id + '|' + c.base + '|' + (c.key || (cfg.p[id]?.hasKey ? 'stored' : '')); };
 /** what the account can use right now, sorted by purpose */
-export const models = (id: string, fresh = false): Promise<Models> => once('m|' + who(id), async () => {
+export const models = (id: string, fresh = false): Promise<Models> => once('m|' + who(id), async () => { let ids: string[] = [];
+  const m = await (async () => {
   const c = conf(id); const uniq = (l: string[]) => [...new Set(l)].sort(); if (c.kind === 'builtin' || c.kind === 'claude') return { chat: [c.model], stt: [], tts: [] };
   if (c.kind === 'gemini') { const l: any[] = []; let t = ''; do { const j = await J(id, `${c.base}/models?pageSize=1000${t ? '&pageToken=' + encodeURIComponent(t) : ''}`); l.push(...(j.models || [])); t = j.nextPageToken || ''; } while (t); const n = (m: any) => m.name.replace('models/', ''); return { chat: uniq(l.filter(m => m.supportedGenerationMethods?.includes('generateContent')).map(n).filter(m => !/tts|image|embedding|audio|live/.test(m))), stt: [], tts: uniq(l.map(n).filter(m => /tts/.test(m))) }; }
   if (c.kind === 'eleven') { const j = await J(id, c.base + '/models'); return { chat: [], stt: [], tts: j.filter((m: any) => m.can_do_text_to_speech).map((m: any) => m.model_id) }; }
-  const j = await J(id, c.base + '/models' + (c.kind === 'anthropic' ? '?limit=1000' : '')); const ids: string[] = (j.data || j.models || []).map((m: any) => m.id || m.name); if (c.kind === 'anthropic') return { chat: ids, stt: [], tts: [] };
+  const j = await J(id, c.base + '/models' + (c.kind === 'anthropic' ? '?limit=1000' : '')); ids = (j.data || j.models || []).map((m: any) => m.id || m.name); if (c.kind === 'anthropic') return { chat: ids, stt: [], tts: [] };
   const tts = id === 'openrouter' ? (await J(id, c.base + '/audio/speech/models').catch(() => ({ data: [] }))).data.map((m: any) => m.id) : ids.filter(m => /tts|text-to-speech|orpheus|kokoro/i.test(m)); const stt = ids.filter(m => /whisper|transcri/i.test(m)); const chat = ids.filter(m => !tts.includes(m) && !stt.includes(m) && !/embed|moderation|dall-e|image|sora|realtime|live-|rerank|guard/i.test(m));
   // a local server may name its models anything, so nothing is hidden there
   return { chat: uniq(chat.length ? chat : ids), stt: uniq(stt.length || !c.local ? stt : ids), tts: uniq(tts.length || !c.local ? tts : ids) };
+  })(); return { ...m, all: ids };
 }, fresh);
 export const listModels = async (id: string) => { const m = await models(id, true); return m.chat.length ? m.chat : m.tts; };
 
@@ -78,67 +90,118 @@ export const voices = (id: string, model: string, fresh = false): Promise<{ list
 
 // ── neutral conversation ──
 export interface Call { id: string; name: string; args: any }
-export interface Turn { role: 'user' | 'assistant' | 'tool'; text: string; calls?: Call[]; results?: { id: string; name: string; out: string; err?: boolean }[]; raw?: any; via?: string; ctx?: string }
-export interface Step { cmd: string; name: string; args: any; ok?: boolean; out?: string }
-export interface Msg { who: 'me' | 'ai' | 'err'; text: string; steps?: Step[]; t: number; undo?: number }
-export const chat = { msgs: [] as Msg[], turns: [] as Turn[], busy: false, ctl: null as AbortController | null, pending: null as null | { steps: Step[]; ok: (v: boolean) => void } };
+export interface Turn { role: 'user' | 'assistant' | 'tool'; text: string; calls?: Call[]; results?: { id: string; name: string; out: string; err?: boolean }[]; raw?: any; via?: string; ctx?: string; /** written by SONIQ itself, not by the user */ auto?: boolean }
+export interface Step { cmd: string; name: string; args: any; ok?: boolean; out?: string; note?: boolean }
+export interface Msg { who: 'me' | 'ai' | 'err'; text: string; steps?: Step[]; t: number; undo?: number; /** the work stopped in the middle */ cut?: boolean }
+export const chat = { msgs: [] as Msg[], turns: [] as Turn[], busy: false, ctl: null as AbortController | null, pending: null as null | { steps: Step[]; ok: (v: boolean) => void }, plan: [] as Plan[], queue: [] as string[], wait: '' };
 
 const aiCmds = () => [...CMDS.values()].filter(c => c.ai); const tn = (id: string) => id.replace(/\./g, '_'); const byTool = (t: string) => aiCmds().find(c => tn(c.id) === t || c.id === t);
-const SYSTEM = () => `אתה הסוכן של SONIQ, תחנת עבודה מקצועית לאודיו. אתה מבצע פעולות אמיתיות בפרויקט באמצעות הכלים, ואינך מסתפק בהסברים.
-כללים:
-- כשמבקשים פעולה, בצע אותה בכלים. כשמבקשים רק הסבר, ענה בלי לשנות דבר.
-- לכל הודעה מצורף מצב הפרויקט. זמנים בפעמות (רבע = 1), תיבה 1 מתחילה בפעמה 0. השתמש במזהים מהמצב.
-- החלטות מיקס מתבססות על מדידה: קרא mix_analyze לפני שינוי עוצמות או EQ, ואמת אחריו. אל תמציא מספרים.
-- לפני שימוש ראשון בפרמטרים של אפקט או כלי שאינך בטוח בהם, קרא fx_help.
-- אפשר להפעיל כמה כלים במקביל כשאין ביניהם תלות. אם כלי נכשל, קרא את השגיאה ותקן.
-- אל תמחק חומר שהמשתמש לא ביקש למחוק. כל הריצה שלך היא צעד ביטול אחד.
-- בסיום כתוב סיכום קצר ומדויק של מה שבוצע, בעברית פשוטה (או בשפת המשתמש), ובלי טבלאות.
-- במלודיה והרמוניה כתוב תווים מוזיקליים אמיתיים: מוטיב, חזרה ושונות, תווי אקורד על פעמות חזקות.
-- לכלי נגינה ולתופים העדף הקלטות אמיתיות מהספרייה על פני סינתיסייזרים, אלא אם ביקשו צליל סינתטי. מזהי הכלים (לשימוש ב-track_add וב-inst_set): ${RINST.map(i => i.id + '=' + i.name).join(', ')}.
-- לאפקטים, אווירות, לופים וצלילי תוף בודדים חפש ב-lib_search והנח עם lib_add. לתופים אנושיים השתמש ב-lib_groove. מזהי צלילים לקוחים רק מתוצאות החיפוש.`;
+const SYSTEM = () => `אתה המפיק והטכנאי של SONIQ, אולפן אודיו מקצועי. אתה עובד עם המשתמש על המוזיקה שלו ומבצע פעולות אמיתיות בפרויקט דרך הכלים.
+
+להבין את המשתמש
+- קרא את כל ההודעה עד סופה. כל דרישה מפורשת מחייבת: אורך, מספר פעמים, מילים, סגנון, סדר, "לא". סימני קריאה, סלנג ושגיאות כתיב הם דרך דיבור; פענח את הכוונה לפי ההקשר, השיחה הקודמת והפרויקט.
+- "זה", "אותו", "כמו קודם", "עוד" מתייחסים לדבר האחרון שדיברתם עליו או לבחירה הנוכחית. אם הוא מזכיר עבודה או שיחה מהעבר שאינה לפניך, חפש ב-memory_search או ב-project_list לפני שאתה אומר שאינך יודע.
+- כשהוא מתלונן, הוא צודק לגבי מה ששמע. בדוק בהאזנה מה גורם לזה ותקן את הגורם, לא רק את מה שקל לשנות. אל תחזור על תיקון שכבר לא עבד.
+- אם חסר פרט, בחר כמו מפיק מנוסה, המשך, וציין מה בחרת. שאל רק כשטעות תהרוס עבודה שלו. כשמבקשים רק הסבר, ענה בלי לשנות דבר.
+
+דרך העבודה
+1. בבקשה עם כמה דרישות, או כשבונים קטע שלם, קרא קודם ל-plan_set: פריט לכל דרישה, במילים של המשתמש ועם המספרים שלו. סמן פריט כגמור רק אחרי שווידאת אותו.
+2. לפני כל שלב כתוב משפט קצר על מה שאתה עושה.
+3. אחרי בנייה או שינוי מוזיקלי משמעותי קרא ל-mix_listen. זו הדרך היחידה שלך לשמוע. תקן את מה שהתגלה והאזן שוב לקטע שתיקנת, עד שזה עונה לבקשה. להשוואת עוצמות בין רצועות קרא mix_analyze.
+4. אל תגיד ששמעת, בדקת או תיקנת אם לא עשית זאת בכלי. אם משהו לא הצליח, אמור מה.
+5. בסיום כתוב בקצרה מה בנית, מה תיקנת אחרי ההאזנה ומה נשאר פתוח. עברית פשוטה או שפת המשתמש, בלי טבלאות.
+
+זיכרון
+- לכל הודעה מצורפים project_state (המצב ברגע ההודעה; למצב עדכני קרא state) ו-memory (מה ששמרת בעבר). פעל לפי הזיכרון בלי שיבקשו.
+- כשהמשתמש מביע העדפה קבועה, מתקן אותך על טעם או דרך עבודה, או קובע החלטה שתשפיע בהמשך, שמור אותה ב-memory_save. אל תשמור פרטים חולפים. אם זיכרון התיישן, מחק אותו.
+
+טכני
+- זמנים בפעמות (רבע = 1); תיבה 1 מתחילה בפעמה 0. מזהים לקוחים מהמצב או מתוצאות הכלים.
+- הפעל כמה כלים יחד כשאין ביניהם תלות. קליפ ארוך כתוב בחלקים של עד 8 תיבות. אם כלי נכשל, קרא את השגיאה ותקן.
+- לפני שימוש ראשון בפרמטרים של אפקט או כלי קרא fx_help. אל תמחק חומר שהמשתמש לא ביקש למחוק. כל הבקשה היא צעד ביטול אחד.
+
+הפקה
+- בנה מבנה עם סמנים ועקומת אנרגיה: קטעים דלילים לפני צפופים, שינוי מורגש כל 8 תיבות, מעבר מתוכנן לכל קטע. דרופ או פזמון שני שונה מהראשון. אל תשכפל קטע שלם בלי שינוי; השתמש ב-gen_song רק אם ביקשו טיוטה מהירה.
+- מלודיה: מוטיב קצר וקליט, חזרה עם שינוי, תווי אקורד על פעמות חזקות, מנוחות. בס וקיק לא מנגנים יחד באותו רגע במוזיקת ריקודים.
+- ריקודים וטראנס: קיק ברצועה נפרדת, gen_drums בסגנון trance או psy, בס rolling או offbeat, ליד ופאדים סינתטיים (poly, fm), mix_duck של הבס והפאדים לפי הקיק, אוטומציית cut בפילטר בעליות. למעברים sound_make, לגמגום קול vocal_stutter: כל הופעה באורך, בגובה ובאופי אחרים.
+- לכל תפקיד רצועה אחת לאורך השיר: העבר track לכלי היצירה במקום לפתוח רצועה חדשה לכל קטע.
+- לכלים אקוסטיים העדף הקלטות: ${RINST.map(i => i.id + '=' + i.name).join(', ')}.
+- לאפקטים, אווירות ולופים חפש ב-lib_search והנח עם lib_add; לתופים אנושיים lib_groove. מזהי צלילים לקוחים רק מהחיפוש. לקריינות speech_generate, וקולות מ-speech_voices.`;
+def('plan.set', 'תוכנית עבודה', 'רשימת כל הדרישות של המשתמש, מוצגת לו. שלח תמיד את הרשימה המלאה, ועדכן done אחרי שווידאת', { items: { t: 'arr', d: 'הדרישות', req: true, of: { type: 'object', properties: { text: { type: 'string' }, done: { type: 'boolean' } }, required: ['text', 'done'] } } }, a => { chat.plan = a.items.map((x: any) => typeof x === 'string' ? { text: x, done: false } : { text: String(x.text), done: !!x.done }).slice(0, 40); S.notify(); return { open: chat.plan.filter(x => !x.done).length }; }, { ro: true });
 const fixArgs = (c: Cmd, a: any) => { if (typeof a === 'string') a = a ? JSON.parse(a) : {}; a = { ...(a || {}) }; for (const k in a) { const d = c.args[k]; if (a[k] === null || a[k] === '') { if (a[k] === null || d?.t !== 'str') delete a[k]; continue; } if (d && (d.t === 'obj' || d.t === 'arr') && typeof a[k] === 'string') { try { a[k] = JSON.parse(a[k]); } catch { if (d.t === 'arr') a[k] = [a[k]]; } } if (d && (d.t === 'num' || d.t === 'int') && typeof a[k] === 'string') a[k] = Number(a[k]); if (d?.t === 'bool' && typeof a[k] === 'string') a[k] = a[k] === 'true'; } return a; };
 const jparse = (s: string) => { try { return JSON.parse(s || '{}'); } catch { return {}; } };
 
-type Rep = { text: string; calls: Call[]; raw?: any };
+type Rep = { text: string; calls: Call[]; raw?: any; /** the reply arrived cut or malformed */ bad?: string };
+const plain = new Set<string>(); const deep = (pid: string) => cfg.think && !plain.has(pid + conf(pid).model) ? cfg.think : '';
+const unthink = (raw: any) => Array.isArray(raw) ? raw.filter((q: any) => !/thinking/.test(q.type || '')) : raw;
+/** sends one chat request; settings that this model refuses are dropped and remembered */
+async function post(pid: string, url: string, signal: AbortSignal, body: any, extra: any): Promise<any> { const go = (b: any) => http(url, { headers: hdr(pid), signal, tries: 7, body: JSON.stringify(b) }).then(r => r.json()); const x = deep(pid) ? extra : {}; try { return await go({ ...body, ...x }); } catch (e: any) { if (e.status !== 400) throw e; let b = { ...body, ...x }, fix = false; if (Object.keys(x).length && /think|reason|effort|output_config/i.test(e.raw || '')) { plain.add(pid + conf(pid).model); b = { ...body }; fix = true; } if (/thinking|signature/i.test(e.raw || '') && conf(pid).kind === 'anthropic') { b.messages = b.messages.map((m: any) => m.role === 'assistant' ? { ...m, content: unthink(m.content) } : m).filter((m: any) => m.content.length); fix = true; } if (!fix) throw e; return go(b); } }
 const gemSchema = (x: any): any => { if (Array.isArray(x.type)) return { type: 'string', description: x.description }; const o: any = { type: x.type }; if (x.description) o.description = x.description; if (x.enum) o.enum = x.enum; if (x.type === 'array') o.items = gemSchema(x.items || { type: 'string' }); if (x.type === 'object') { if (!x.properties || !Object.keys(x.properties).length) return { type: 'string', description: (x.description || '') + ' (JSON object)' }; o.properties = Object.fromEntries(Object.entries(x.properties).map(([k, v]) => [k, gemSchema(v)])); if (x.required?.length) o.required = x.required; } return o; };
 async function ask(pid: string, turns: Turn[], signal: AbortSignal, textMode: boolean): Promise<Rep> {
-  const c = conf(pid), cmds = aiCmds(); const last = turns.map(t => t.role).lastIndexOf('user'); const ut = (t: Turn, i: number) => t.text + (i === last && t.ctx ? '\n\n<project_state>\n' + t.ctx + '\n</project_state>' : '');
+  const c = conf(pid), cmds = aiCmds(); const last = turns.map(t => t.role).lastIndexOf('user'); const ut = (t: Turn, i: number) => t.text + ((i === last || c.kind === 'anthropic') && t.ctx ? '\n\n' + t.ctx : '');
   if (textMode || c.kind === 'claude') {
     const list = cmds.map(q => `${q.id}(${Object.entries(q.args).map(([k, a]) => k + (a.req ? '' : '?') + ':' + (a.e ? a.e.join('|') : a.t)).join(', ')}) – ${q.desc}`).join('\n'); const sys = SYSTEM() + `\n\nאין לך ממשק כלים. להפעלת פקודות החזר בלוק אחד בלבד בפורמט:\n\`\`\`soniq\n[{"cmd":"track.add","args":{"kind":"audio"}}]\n\`\`\`\nותקבל את התוצאות בהודעה הבאה. כשסיימת, ענה בטקסט רגיל ללא בלוק.\nהפקודות:\n${list}`;
     const ms = turns.map((t, i) => ({ role: t.role === 'assistant' ? 'assistant' : 'user', content: t.role === 'tool' ? 'תוצאות:\n' + t.results!.map(r => `${r.name}: ${r.out}`).join('\n') : t.role === 'user' ? ut(t, i) : t.text + (t.calls?.length ? '\n```soniq\n' + JSON.stringify(t.calls.map(q => ({ cmd: q.name, args: q.args }))) + '\n```' : '') })); let text: string;
     if (c.kind === 'claude') { const smp = await (window as any).claude?.use?.('sample').catch(() => null); if (!smp) throw new Error('Claude המובנה אינו זמין כאן. יש לבחור ספק אחר בהגדרות'); text = await claudeSample(smp, sys, ms); } else text = (await raw(pid, sys, ms, signal)); const m = /```soniq\s*([\s\S]*?)```/.exec(text) || /```json\s*(\[[\s\S]*?"cmd"[\s\S]*?)```/.exec(text); let calls: Call[] = []; if (m) { try { calls = JSON.parse(m[1]).map((q: any, i: number) => ({ id: 't' + Date.now() + i, name: q.cmd, args: q.args || {} })); } catch { calls = [{ id: 'x', name: '_invalid', args: {} }]; } } return { text: text.replace(/```(soniq|json)[\s\S]*?```/g, '').replace(/<think>[\s\S]*?<\/think>/g, '').trim(), calls };
   }
   if (c.kind === 'openai') { const messages: any[] = [{ role: 'system', content: SYSTEM() }]; turns.forEach((t, i) => { if (t.role === 'user') messages.push({ role: 'user', content: ut(t, i) }); else if (t.role === 'assistant') messages.push({ role: 'assistant', content: t.text || null, ...(t.calls?.length ? { tool_calls: t.calls.map(q => ({ id: q.id, type: 'function', function: { name: tn(q.name), arguments: JSON.stringify(q.args) } })) } : {}) }); else for (const r of t.results!) messages.push({ role: 'tool', tool_call_id: r.id, content: r.out }); });
-    const j = await (await http(c.base + '/chat/completions', { headers: hdr(pid), signal, body: JSON.stringify({ model: c.model, messages, tools: cmds.map(q => ({ type: 'function', function: { name: tn(q.id), description: q.desc, parameters: schema(q) } })) }) })).json(); const m = j.choices?.[0]?.message; if (!m) throw new Error('הספק החזיר תשובה ריקה'); return { text: (m.content || '').replace(/<think>[\s\S]*?<\/think>/g, '').trim(), calls: (m.tool_calls || []).map((q: any, i: number) => ({ id: q.id || 'c' + i, name: byTool(q.function.name)?.id || q.function.name, args: typeof q.function.arguments === 'string' ? jparse(q.function.arguments) : q.function.arguments })) }; }
+    const j = await post(pid, c.base + '/chat/completions', signal, { model: c.model, messages, tools: cmds.map(q => ({ type: 'function', function: { name: tn(q.id), description: q.desc, parameters: schema(q) } })) }, pid === 'openrouter' ? { reasoning: { effort: cfg.think } } : pid === 'openai' || pid === 'groq' ? { reasoning_effort: cfg.think } : {}); if (j.choices?.[0]?.finish_reason === 'length') return { text: '', calls: [], bad: 'length' }; const m = j.choices?.[0]?.message; if (!m) throw new Error('הספק החזיר תשובה ריקה'); return { text: (m.content || '').replace(/<think>[\s\S]*?<\/think>/g, '').trim(), calls: (m.tool_calls || []).map((q: any, i: number) => ({ id: q.id || 'c' + i, name: byTool(q.function.name)?.id || q.function.name, args: typeof q.function.arguments === 'string' ? jparse(q.function.arguments) : q.function.arguments })) }; }
   if (c.kind === 'anthropic') { const messages: any[] = turns.map((t, i) => t.role === 'user' ? { role: 'user', content: ut(t, i) } : t.role === 'assistant' ? { role: 'assistant', content: t.via === pid && t.raw ? t.raw : [...(t.text ? [{ type: 'text', text: t.text }] : []), ...(t.calls || []).map(q => ({ type: 'tool_use', id: q.id, name: tn(q.name), input: q.args }))] } : { role: 'user', content: t.results!.map(r => ({ type: 'tool_result', tool_use_id: r.id, content: r.out, is_error: !!r.err })) }).filter(m => m.content.length);
-    const j = await (await http(c.base + '/messages', { headers: hdr(pid), signal, body: JSON.stringify({ model: c.model, max_tokens: 8192, system: [{ type: 'text', text: SYSTEM(), cache_control: { type: 'ephemeral' } }], messages, tools: cmds.map(q => ({ name: tn(q.id), description: q.desc, input_schema: schema(q) })) }) })).json(); return { raw: j.content, text: j.content.filter((q: any) => q.type === 'text').map((q: any) => q.text).join('\n'), calls: j.content.filter((q: any) => q.type === 'tool_use').map((q: any) => ({ id: q.id, name: byTool(q.name)?.id || q.name, args: q.input })) }; }
+    const j = await post(pid, c.base + '/messages', signal, { model: c.model, max_tokens: 32000, cache_control: { type: 'ephemeral' }, system: [{ type: 'text', text: SYSTEM(), cache_control: { type: 'ephemeral' } }], messages, tools: cmds.map(q => ({ name: tn(q.id), description: q.desc, input_schema: schema(q) })) }, { thinking: { type: 'adaptive' }, output_config: { effort: cfg.think } }); if (j.stop_reason === 'max_tokens') return { text: '', calls: [], bad: 'max_tokens' }; if (j.stop_reason === 'refusal') throw new Error('הספק סירב לבקשה הזו'); return { raw: j.content, text: j.content.filter((q: any) => q.type === 'text').map((q: any) => q.text).join('\n'), calls: j.content.filter((q: any) => q.type === 'tool_use').map((q: any) => ({ id: q.id, name: byTool(q.name)?.id || q.name, args: q.input })) }; }
   if (c.kind === 'gemini') { const contents = turns.map((t, i) => t.role === 'user' ? { role: 'user', parts: [{ text: ut(t, i) }] } : t.role === 'assistant' ? { role: 'model', parts: t.via === pid && t.raw ? t.raw : [...(t.text ? [{ text: t.text }] : []), ...(t.calls || []).map(q => ({ functionCall: { name: tn(q.name), args: q.args } }))] } : { role: 'user', parts: t.results!.map(r => ({ functionResponse: { name: tn(r.name), response: { result: r.out } } })) });
-    const j = await (await http(`${c.base}/models/${c.model}:generateContent`, { headers: hdr(pid), signal, body: JSON.stringify({ systemInstruction: { parts: [{ text: SYSTEM() }] }, contents, tools: [{ functionDeclarations: cmds.map(q => { const s = gemSchema(schema(q)); return { name: tn(q.id), description: q.desc, ...(s.type === 'object' ? { parameters: s } : {}) }; }) }] }) })).json(); const ps = j.candidates?.[0]?.content?.parts; if (!ps) throw new Error('Gemini לא החזיר תשובה' + (j.candidates?.[0]?.finishReason ? ': ' + j.candidates[0].finishReason : '')); return { raw: ps, text: ps.filter((q: any) => q.text && !q.thought).map((q: any) => q.text).join(''), calls: ps.filter((q: any) => q.functionCall).map((q: any, i: number) => ({ id: q.functionCall.id || 'g' + Date.now() + i, name: byTool(q.functionCall.name)?.id || q.functionCall.name, args: q.functionCall.args || {} })) }; }
+    const j = await post(pid, `${c.base}/models/${c.model}:generateContent`, signal, { systemInstruction: { parts: [{ text: SYSTEM() }] }, contents, tools: [{ functionDeclarations: cmds.map(q => { const s = gemSchema(schema(q)); return { name: tn(q.id), description: q.desc, ...(s.type === 'object' ? { parameters: s } : {}) }; }) }] }, { generationConfig: { thinkingConfig: { thinkingLevel: cfg.think.toUpperCase() } } }); const fr = j.candidates?.[0]?.finishReason || ''; if (/MALFORMED|UNEXPECTED_TOOL|MAX_TOKENS|TOO_MANY/.test(fr)) return { text: '', calls: [], bad: fr }; const ps = j.candidates?.[0]?.content?.parts; if (!ps) throw new Error('Gemini לא החזיר תשובה' + (j.candidates?.[0]?.finishReason ? ': ' + j.candidates[0].finishReason : '')); return { raw: ps, text: ps.filter((q: any) => q.text && !q.thought).map((q: any) => q.text).join(''), calls: ps.filter((q: any) => q.functionCall).map((q: any, i: number) => ({ id: q.functionCall.id || 'g' + Date.now() + i, name: byTool(q.functionCall.name)?.id || q.functionCall.name, args: q.functionCall.args || {} })) }; }
   throw new Error('ספק זה אינו תומך בצ\'אט');
 }
-async function raw(pid: string, sys: string, ms: any[], signal: AbortSignal): Promise<string> { const c = conf(pid); const j = await (await http(c.base + '/chat/completions', { headers: hdr(pid), signal, body: JSON.stringify({ model: c.model, messages: [{ role: 'system', content: sys }, ...ms] }) })).json(); return j.choices?.[0]?.message?.content || ''; }
+async function raw(pid: string, sys: string, ms: any[], signal: AbortSignal): Promise<string> { const c = conf(pid); const j = await (await http(c.base + '/chat/completions', { headers: hdr(pid), signal, tries: 7, body: JSON.stringify({ model: c.model, messages: [{ role: 'system', content: sys }, ...ms] }) })).json(); return j.choices?.[0]?.message?.content || ''; }
 async function claudeSample(smp: any, sys: string, ms: { role: string; content: string }[]): Promise<string> { const m: { role: string; content: string }[] = []; for (const x of ms) { const l = m[m.length - 1]; if (l && l.role === x.role) l.content += '\n\n' + x.content; else m.push({ ...x }); } m[0] = { role: 'user', content: sys + '\n\n---\n' + m[0].content }; try { return (await smp(m, { cache: false })).text; } catch (e: any) { throw new Error(e?.code === 'not_granted' ? 'לא ניתנה הרשאה לשימוש ב-Claude' : 'Claude אינו זמין כרגע: ' + (e?.message || e?.code || e)); } }
 
 const noTools = new Set<string>();
-/** Run one user request to completion. */
+const store = () => saveTalk({ id: S.p.id, name: S.p.name, t: Date.now(), msgs: chat.msgs.slice(-200), turns: chat.turns, plan: chat.plan });
+const size = (l: Turn[]) => l.reduce((n, t) => n + t.text.length + (t.ctx?.length || 0) + (t.raw ? JSON.stringify(t.raw).length : JSON.stringify(t.calls || []).length) + (t.results || []).reduce((q, x) => q + x.out.length, 0), 0);
+/** A long conversation keeps its last requests whole; of the older ones, what was asked and what was answered remains. */
+export function shorten(turns: Turn[], max = 420000): Turn[] { if (size(turns) <= max) return turns; const starts = turns.map((t, i) => t.role === 'user' && !t.auto && i ? i : -1).filter(i => i > 0); let k = starts.find(i => size(turns.slice(i)) < max * 0.6) ?? starts.at(-1) ?? 0; const old = turns.slice(0, k), rest = turns.slice(k).map(t => ({ ...t, raw: unthink(t.raw) })); if (size(rest) > max) { let left = size(rest) - max * 0.7; for (const t of rest.slice(0, -12)) { if (left <= 0) break; t.results = t.results?.map(x => { if (x.out.length < 400) return x; left -= x.out.length - 300; return { ...x, out: x.out.slice(0, 300) + '… (קוצר)' }; }); } } const say = old.filter(t => t.text && !t.auto && (t.role === 'user' || t.role === 'assistant' && !t.calls?.length)).map(t => (t.role === 'user' ? 'המשתמש: ' : 'אתה: ') + t.text.slice(0, 3000)).join('\n'); return say ? [{ role: 'user', text: '[תמצית השיחה הקודמת]\n' + say.slice(-24000), auto: true }, { role: 'assistant', text: 'קראתי, אני ממשיך משם.' }, ...rest] : rest; }
+/** a saved conversation may end in the middle of a step */
+const whole = (l: Turn[]) => { const o = [...l]; while (o.length && o.at(-1)!.role === 'assistant' && o.at(-1)!.calls?.length) o.pop(); return o; };
+const context = async () => `<memory>\n${JSON.stringify(await recall())}\n</memory>\n<project_state>\n${JSON.stringify(summary())}\n</project_state>`;
+const QUIET = /^(plan|memory|view|select|state|play|transport|undo|redo|project\.(save|notes|rename|list|peek|open|export))/;
+const STEPS = 90;
+
+/** Run one user request to completion. While it runs, further messages join it. */
 export async function send(text: string) {
-  if (chat.busy || !text.trim()) return; const pid = cfg.active, c = conf(pid); chat.msgs.push({ who: 'me', text, t: Date.now() }); chat.busy = true; const ctl = chat.ctl = new AbortController(); S.notify(); const msg: Msg = { who: 'ai', text: '', steps: [], t: Date.now() }; const depth = S.past.length;
+  if (!text.trim()) return; const pid = cfg.active, c = conf(pid); if (chat.busy) { if (c.kind !== 'builtin') { chat.queue.push(text); chat.msgs.splice(Math.max(0, chat.msgs.length - 1), 0, { who: 'me', text, t: Date.now() }); S.notify(); } return; }
+  chat.msgs.push({ who: 'me', text, t: Date.now() }); chat.busy = true; chat.queue = []; const ctl = chat.ctl = new AbortController(); S.notify(); const msg: Msg = { who: 'ai', text: '', steps: [], t: Date.now() }; const depth = S.past.length;
   S.by = 'ai'; S.begin('AI: ' + text.slice(0, 60));
   try {
     if (c.kind === 'builtin') { const plan = interpret(text); if (!plan.length) { msg.text = 'לא זיהיתי הוראה מוכרת. אפשר לנסח ישיר, למשל: ״הוסף רצועת אודיו בשם שירה״, ״הנמך את הבס ב-3 דציבל״, ״צור תופים בסגנון הורה 8 תיבות״. להבנה חופשית יש לחבר ספק AI בהגדרות.'; chat.msgs.push(msg); return; } chat.msgs.push(msg); let okc = 0; for (const q of plan) { const r = await exec(q.cmd, q.args, msg); if (!r.err) okc++; } msg.text = okc === plan.length ? 'בוצע.' : okc ? 'בוצע חלקית, חלק מהפעולות נכשלו.' : 'הפעולה לא הצליחה.'; return; }
     if (!c.ready) throw new Error(`לא הוגדר מפתח עבור ${c.name}. אפשר להוסיף אותו בהגדרות ← AI`);
-    chat.turns.push({ role: 'user', text, ctx: JSON.stringify(summary()) }); if (chat.turns.length > 60) { let k = chat.turns.length - 40; while (k < chat.turns.length && chat.turns[k].role !== 'user') k++; chat.turns = chat.turns.slice(k); } chat.msgs.push(msg); S.notify();
-    for (let step = 0; step < 24; step++) {
+    chat.turns = shorten(chat.turns); chat.plan = chat.plan.some(x => !x.done) ? chat.plan : []; chat.turns.push({ role: 'user', text, ctx: await context() }); chat.msgs.push(msg); S.notify(); store();
+    let edits = 0, unheard = 0, nudges = 0, bad = 0, open = -1; const auto = async (t: string) => { chat.turns.push({ role: 'user', auto: true, text: '[בדיקה אוטומטית של SONIQ, לא הודעה מהמשתמש] ' + t, ctx: await context() }); };
+    for (let step = 0; step < STEPS; step++) {
       let r: Rep; const key = pid + c.model; try { r = await ask(pid, chat.turns, ctl.signal, noTools.has(key)); } catch (e: any) { if (c.kind === 'openai' && !noTools.has(key) && (e.status === 400 || e.status === 404) && /tool|function/i.test(e.message)) { noTools.add(key); r = await ask(pid, chat.turns, ctl.signal, true); } else throw e; }
-      chat.turns.push({ role: 'assistant', text: r.text, calls: r.calls, raw: r.raw, via: pid }); if (r.text) { msg.text = r.text; S.notify(); } if (!r.calls.length) break;
+      if (r.bad) { if (++bad > 3) throw new Error('המודל החזיר שוב ושוב תשובה קטועה. כדאי לבחור מודל חזק יותר בהגדרות ← AI'); await auto('התשובה האחרונה נקטעה או לא הייתה תקינה (' + r.bad + '). המשך מאותה נקודה, בקריאות קטנות יותר.'); continue; }
+      if (r.text || r.calls.length) chat.turns.push({ role: 'assistant', text: r.text, calls: r.calls, raw: r.raw, via: pid });
+      if (!r.calls.length) {
+        if (r.text) msg.text = r.text; S.notify(); if (chat.queue.length) { chat.turns.push(...await Promise.all(chat.queue.splice(0).map(async t => ({ role: 'user' as const, text: t, ctx: await context() })))); continue; }
+        // nothing is called finished before it was compared with the request and heard
+        const left = chat.plan.filter(x => !x.done); const need: string[] = []; if (left.length && left.length !== open) need.push('בתוכנית נשארו פתוחים: ' + left.map(x => '״' + x.text + '״').join('; ') + '. בצע אותם, או אמור למשתמש במפורש מה לא ניתן ולמה, ועדכן את plan_set.'); if (unheard >= 6 && songHas()) need.push(`שינית את המוזיקה (${unheard} פעולות) ולא הקשבת לתוצאה. קרא mix_listen, השווה למה שהמשתמש ביקש ותקן מה שלא טוב.`);
+        if (!need.length || nudges >= 4) break; nudges++; open = left.length; if (r.text) msg.steps!.push({ cmd: '', name: r.text, args: null, note: true, ok: true }); await auto(need.join('\n')); continue;
+      }
+      if (r.text) { msg.steps!.push({ cmd: '', name: r.text, args: null, note: true, ok: true }); S.notify(); }
       const writes = r.calls.filter(q => { const m = CMDS.get(q.name); return m && !m.ro; }); if (cfg.confirm && writes.length) { const ok = await new Promise<boolean>(ok => { chat.pending = { steps: writes.map(q => ({ cmd: q.name, name: CMDS.get(q.name)?.name || q.name, args: q.args })), ok }; S.notify(); }); chat.pending = null; if (!ok) { chat.turns.push({ role: 'tool', text: '', results: r.calls.map(q => ({ id: q.id, name: q.name, out: 'המשתמש דחה את הפעולה', err: true })) }); msg.text ||= 'הפעולות נדחו ולא בוצעו.'; chat.turns.push({ role: 'assistant', text: msg.text }); break; } }
-      const res: Turn['results'] = []; for (const q of r.calls) { if (ctl.signal.aborted) { res.push({ id: q.id, name: q.name, out: 'הופסק', err: true }); continue; } const o = await exec(q.name, q.args, msg); res.push({ id: q.id, name: q.name, out: o.out, err: o.err }); } chat.turns.push({ role: 'tool', text: '', results: res }); if (ctl.signal.aborted) { chat.turns.push({ role: 'assistant', text: 'הופסק.' }); throw Object.assign(new Error('abort'), { name: 'AbortError' }); }
-      if (step === 23) msg.text += '\n(הסוכן הגיע למגבלת הצעדים)';
+      const res: Turn['results'] = []; for (const q of r.calls) { if (ctl.signal.aborted) { res.push({ id: q.id, name: q.name, out: 'הופסק', err: true }); continue; } const o = await exec(q.name, q.args, msg); if (S.idle()) S.begin('AI: ' + text.slice(0, 60)); const m = CMDS.get(q.name); if (!o.err && q.name === 'mix.listen') unheard = 0; else if (!o.err && m && !m.ro && !QUIET.test(m.id)) { edits++; unheard++; } res.push({ id: q.id, name: q.name, out: o.out, err: o.err }); }
+      chat.turns.push({ role: 'tool', text: '', results: res }); store(); if (ctl.signal.aborted) throw Object.assign(new Error('abort'), { name: 'AbortError' });
+      if (chat.queue.length) for (const t of chat.queue.splice(0)) chat.turns.push({ role: 'user', text: t, ctx: await context() });
+      if (size(chat.turns) > 900000) chat.turns = shorten(chat.turns, 700000);
+      if (step === STEPS - 1) { msg.cut = true; msg.text += '\n(הבקשה ארוכה מאוד ונעצרה באמצע. אפשר להמשיך מאותה נקודה)'; }
     }
     if (!msg.text) msg.text = msg.steps!.length ? 'בוצע.' : 'לא התקבלה תשובה.';
-  } catch (e: any) { while (chat.turns.length && chat.turns.at(-1)!.role === 'user') chat.turns.pop(); if (e.name === 'AbortError') msg.text = (msg.text ? msg.text + '\n' : '') + 'הופסק על ידך.'; else chat.msgs.push({ who: 'err', text: e.message, t: Date.now() }); if (!msg.text && !msg.steps!.length) chat.msgs = chat.msgs.filter(m => m !== msg); }
-  finally { S.end(); S.by = 'user'; if (S.past.length > depth) msg.undo = S.past.length; chat.busy = false; chat.ctl = null; S.notify(); }
+  } catch (e: any) { if (e.name === 'AbortError') { msg.text = (msg.text ? msg.text + '\n' : '') + 'הופסק על ידך.'; chat.turns = whole(chat.turns); if (chat.turns.length) chat.turns.push({ role: 'assistant', text: 'הופסק על ידי המשתמש.' }); } else { const again = [408, 429, 500, 502, 503, 504, 529].includes(e.status) || e.net || msg.steps!.length > 0; if (!again) while (chat.turns.length && chat.turns.at(-1)!.role === 'user') chat.turns.pop(); chat.msgs.push({ who: 'err', text: e.message + (msg.steps!.length ? '\nמה שכבר נבנה נשמר בפרויקט.' : ''), t: Date.now(), cut: again && c.kind !== 'builtin' }); } if (!msg.text && !msg.steps!.length) chat.msgs = chat.msgs.filter(m => m !== msg); }
+  finally { S.end(); S.by = 'user'; if (S.past.length > depth) msg.undo = S.past.length; chat.busy = false; chat.ctl = null; chat.wait = ''; chat.queue = []; S.notify(); store(); }
 }
+const songHas = () => S.p.tracks.some(t => t.clips.length);
+export const CONTINUE = 'המשך בדיוק מהמקום שבו העבודה נעצרה. בדוק קודם מה כבר קיים בפרויקט, ואל תבנה שוב מה שכבר נעשה.';
 async function exec(name: string, args: any, msg: Msg): Promise<{ out: string; err?: boolean }> { const c = CMDS.get(name) || byTool(name); const st: Step = { cmd: name, name: c?.name || name, args }; msg.steps!.push(st); S.notify(); try { if (!c || !c.ai) throw new Error('פקודה לא קיימת או פורמט לא תקין'); st.args = fixArgs(c, args); const r = await run(c.id, st.args); st.ok = true; const o = r === undefined ? 'בוצע' : JSON.stringify(r); st.out = o.slice(0, 400); return { out: o.length > 24000 ? o.slice(0, 24000) + '…' : o }; } catch (e: any) { st.ok = false; st.out = e.message || String(e); return { out: 'שגיאה: ' + st.out, err: true }; } finally { S.notify(); } }
-export const resetChat = () => { chat.msgs = []; chat.turns = []; S.notify(); };
-S.onProject.push((a, b) => { if (a.id !== b.id) { chat.turns = []; } });
+export const resetChat = () => { chat.msgs = []; chat.turns = []; chat.plan = []; dropTalk(S.p.id); S.notify(); };
+// every project has its own conversation; a request that itself opens a project takes the conversation along
+const restore = async (id: string) => { const t = await loadTalk(id); if (S.p.id !== id || chat.busy || chat.msgs.length || !t) return; chat.msgs = t.msgs.map(({ undo, ...m }) => m); chat.turns = whole(t.turns); chat.plan = t.plan || []; S.notify(); };
+S.onProject.push((a, b) => { if (a.id === b.id || chat.busy) return; chat.msgs = []; chat.turns = []; chat.plan = []; restore(b.id); });

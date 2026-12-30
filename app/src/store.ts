@@ -34,6 +34,7 @@ class Store {
   }
   /** Group many edits (a drag, an AI run) into one undo step. */
   begin(label: string) { if (this.depth++ === 0) this.grp = { label, p: this.p, by: this.by, t: Date.now() }; }
+  idle() { return this.depth === 0; }
   end() { if (--this.depth > 0) return; this.depth = 0; const g = this.grp; this.grp = null; if (g && g.p !== this.p) this.past.push(g); this.notify(); }
   cancel() { if (this.grp) { const p = this.grp.p; this.grp = null; this.depth = 0; this.swap(p); } }
   undo() { const s = this.past.pop(); if (!s) return null; this.future.push({ ...s, p: this.p }); this.swap(s.p); return s.label; }

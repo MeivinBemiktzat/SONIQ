@@ -25,14 +25,11 @@ jobs:
       - run: cargo test --release -p soniq-engine -- --skip realtime_headroom
       - uses: actions/upload-artifact@v4
         with: { name: page, path: app/dist/index.html }
-  desktop:
+  windows:
     needs: page
-    strategy:
-      fail-fast: false
-      matrix: { os: [windows-latest, ubuntu-latest, macos-latest] }
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
     defaults: { run: { shell: bash } }
-    steps:
+    steps: &desktop
       - uses: actions/checkout@v4
       - run: rustup update stable && rustup default stable
       - uses: actions/download-artifact@v4
@@ -75,14 +72,40 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Windows'
         with: { name: installer, path: out, compression-level: 0, if-no-files-found: error }
-  # a new version number in host/Cargo.toml becomes a release, once every system has passed its tests
+      - name: package
+        if: runner.os != 'Windows'
+        run: |
+          mkdir -p pack/SONIQ/library out
+          cp target/release/soniq pack/SONIQ/
+          cp -r library/i library/s library/CREDITS.md pack/SONIQ/library/
+          tar -C pack -czf out/SONIQ-$RUNNER_OS-full.tar.gz SONIQ
+      - name: run the packed program with its own library
+        if: runner.os != 'Windows'
+        run: |
+          mkdir try && tar -C try -xzf out/SONIQ-$RUNNER_OS-full.tar.gz
+          SONIQ_BIN="$PWD/try/SONIQ/soniq" SONIQ_LIB=own node app/test/host.mjs
+      - uses: actions/upload-artifact@v4
+        if: runner.os != 'Windows'
+        with: { name: 'SONIQ-${{ runner.os }}', path: out, compression-level: 0, if-no-files-found: error }
+
+  unix:
+    needs: page
+    strategy:
+      fail-fast: false
+      matrix: { os: [ubuntu-latest, macos-latest] }
+    runs-on: ${{ matrix.os }}
+    defaults: { run: { shell: bash } }
+    steps: *desktop
+
+  # a new version number in host/Cargo.toml becomes a release, as soon as Windows has passed its tests; Linux and macOS join it when theirs pass
   release:
     if: github.ref == 'refs/heads/main'
-    needs: desktop
+    needs: windows
     runs-on: ubuntu-latest
     concurrency: release
     permissions: { contents: write }
     env: { GH_TOKEN: '${{ github.token }}' }
+    outputs: { new: '${{ steps.v.outputs.new }}', version: '${{ steps.v.outputs.version }}' }
     steps:
       - uses: actions/checkout@v4
       - id: v
@@ -104,3 +127,13 @@ jobs:
           done
           exit 1
         env: { V: '${{ steps.v.outputs.version }}' }
+  release-unix:
+    if: needs.release.outputs.new
+    needs: [release, unix]
+    runs-on: ubuntu-latest
+    permissions: { contents: write }
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { pattern: SONIQ-*, path: dl, merge-multiple: true }
+      - run: gh release upload "v$V" dl/* --clobber --repo "$GITHUB_REPOSITORY"
+        env: { GH_TOKEN: '${{ github.token }}', V: '${{ needs.release.outputs.version }}' }

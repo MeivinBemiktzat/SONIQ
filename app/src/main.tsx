@@ -1,6 +1,7 @@
 import { render, options } from 'preact';
 import { S, toast } from './store';
 import './speech';
+import './craft';
 import { App } from './ui/App';
 import { openLocal } from './files';
 import * as cmds from './commands';
