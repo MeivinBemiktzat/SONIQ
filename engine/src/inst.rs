@@ -5,6 +5,13 @@ use std::rc::Rc;
 
 pub struct Buf { pub l: Vec<f32>, pub r: Vec<f32>, pub sr: f32 }
 impl Buf { #[inline(always)] pub fn right(&self) -> &[f32] { if self.r.is_empty() { &self.l } else { &self.r } } }
+/// Library recordings are kept as 16-bit audio, so a deeply sampled instrument takes half the memory.
+pub struct Pcm { pub l: Vec<i16>, pub r: Vec<i16>, pub sr: f32 }
+#[derive(Clone, Default)] pub enum Take { #[default] None, F(Rc<Buf>), I(Rc<Pcm>) }
+impl Take { fn len(&self) -> usize { match self { Take::None => 0, Take::F(b) => b.l.len(), Take::I(b) => b.l.len() } } fn sr(&self) -> f32 { match self { Take::None => 48000.0, Take::F(b) => b.sr, Take::I(b) => b.sr } } }
+trait Smp: Copy { fn f(self) -> f32; }
+impl Smp for f32 { #[inline(always)] fn f(self) -> f32 { self } }
+impl Smp for i16 { #[inline(always)] fn f(self) -> f32 { self as f32 * (1.0 / 32768.0) } }
 
 pub trait Inst {
     fn on(&mut self, note: i32, vel: f32, p: &[f32]);
@@ -14,7 +21,8 @@ pub trait Inst {
     fn run(&mut self, p: &[f32], l: &mut [f32], r: &mut [f32], bpm: f32);
     fn sample(&mut self, _b: Option<Rc<Buf>>) {}
     /// further recordings that zones can point to
-    fn add_sample(&mut self, _b: Rc<Buf>) {}
+    /// recording number `i` of a multi-sample instrument; it may arrive while the instrument is playing
+    fn part(&mut self, _i: usize, _b: Take) {}
     /// key/velocity map of a multi-sample instrument, 16 numbers per zone (see `Zone`)
     fn zones(&mut self, _z: &[f64]) {}
 }
@@ -60,7 +68,7 @@ pub fn make(id: &str, sr: f32) -> Option<Box<dyn Inst>> {
         "organ" => Box::new(Organ { sr, v: vec![], rot: 0.0 }),
         "pluck" => Box::new(Pluck { sr, v: vec![], rng: Rng(5), body: [[Biquad::new(Coef::new(Shape::Bell, sr, 110.0, 2.5, 7.0)), Biquad::new(Coef::new(Shape::Bell, sr, 220.0, 3.0, 6.0)), Biquad::new(Coef::new(Shape::Bell, sr, 430.0, 2.0, 4.0))]; 2] }),
         "drums" => Box::new(Drums { sr, v: vec![], rng: Rng(1234) }),
-        "multi" => Box::new(Multi { sr, v: vec![], b: vec![], z: vec![], rr: [0; 128], lfo: 0.0, rng: Rng(77) }),
+        "multi" => Box::new(Multi { sr, v: vec![], b: vec![], z: vec![], rr: [0; 128], lfo: 0.0, rng: Rng(77), p: [0.0, 20000.0], play: vec![] }),
         "sampler" => Box::new(Sampler { sr, v: vec![], b: None }),
         _ => return None,
     })
@@ -356,48 +364,75 @@ impl Inst for Sampler {
 }
 
 // ───── recorded multi-sample instrument ─────
-/// lokey hikey lovel hivel root tune(cents) gain start end loopStart loopEnd rrIndex rrCount choke oneshot recording
-#[derive(Clone, Copy)] struct Zone { k: (i32, i32), vl: (f32, f32), root: f32, gain: f32, st: f64, end: f64, lp: (f64, f64), rr: u32, rrn: u32, choke: i32, one: bool, tune: f32, b: usize }
-struct MV { n: i32, z: Zone, pos: f64, rate: f64, g: f32, e: Env, cut: f32, f: [Svf; 2], one: bool }
-struct Multi { sr: f32, v: Vec<MV>, b: Vec<Rc<Buf>>, z: Vec<Zone>, rr: [u32; 128], lfo: f32, rng: Rng }
+/// lokey hikey lovel hivel root tune(cents) gain start end loopStart loopEnd rrIndex rrCount choke oneshot recording release
+#[derive(Clone, Copy)] struct Zone { k: (i32, i32), vl: (f32, f32), root: f32, gain: f32, st: f64, end: f64, lp: (f64, f64), rr: u32, rrn: u32, choke: i32, one: bool, tune: f32, b: usize, rel: bool }
+pub const ZONE: usize = 17;
+struct MV { n: i32, z: Zone, pos: f64, rate: f64, g: f32, e: Env, cut: f32, f: [Svf; 2], one: bool, dy: f32, age: usize }
+struct Multi { sr: f32, v: Vec<MV>, b: Vec<Take>, z: Vec<Zone>, rr: [u32; 128], lfo: f32, rng: Rng, p: [f32; 2], play: Vec<usize> }
+impl Multi {
+    fn has(&self, z: &Zone) -> bool { self.b.get(z.b).map_or(false, |b| (z.st as usize) < b.len()) }
+    /// zones to sound for a key; a layer whose recording has not arrived yet is covered by the nearest one that has
+    fn pick(&mut self, n: i32, vm: f32, c: u32) {
+        self.play.clear(); let mut gap = false; let mut best = f32::MAX;
+        for (i, z) in self.z.iter().enumerate() { if z.rel || n < z.k.0 || n > z.k.1 || vm < z.vl.0 - 0.5 || vm >= z.vl.1 + 0.5 || c % z.rrn != z.rr { continue; } if self.has(z) { self.play.push(i); } else { gap = true; } }
+        if !self.play.is_empty() || !gap { return; }
+        let far = |z: &Zone| { let q = |a: f32, b: f32, x: f32| (a - x).max(x - b).max(0.0); q(z.vl.0, z.vl.1, vm) + q(z.k.0 as f32, z.k.1 as f32, n as f32) * 24.0 + if c % z.rrn == z.rr { 0.0 } else { 0.5 } };
+        let mut k = usize::MAX; for (i, z) in self.z.iter().enumerate() { if !z.rel && !z.one && self.has(z) { let d = far(z); if d < best { best = d; k = i; } } }
+        if k == usize::MAX { for (i, z) in self.z.iter().enumerate() { if !z.rel && z.one && n >= z.k.0 && n <= z.k.1 && self.has(z) { let d = far(z); if d < best { best = d; k = i; } } } }
+        if k < usize::MAX { self.play.push(k); }
+    }
+    fn start(&mut self, z: Zone, n: i32, g: f32, semi: f32, cut: f32, dy: f32) {
+        let b = &self.b[z.b]; let len = b.len() as f64; if self.v.len() >= MAXV * 2 { let k = self.v.iter().position(|v| v.e.st >= 2).unwrap_or(0); self.v.remove(k); }
+        self.v.push(MV { n, z: Zone { end: z.end.min(len), lp: if z.lp.1 > z.lp.0 && z.lp.1 <= len { z.lp } else { (0.0, 0.0) }, ..z }, pos: z.st, rate: (semi / 12.0).exp2() as f64 * (b.sr() / self.sr) as f64, g, e: Env::new(), cut, f: Default::default(), one: z.one || z.rel, dy, age: 0 });
+    }
+}
+/// render settings shared by all voices of a block
+struct Blk { a: f32, d: f32, s: f32, rel: f32, g: f32, w: f32, vib: f64, sr: f32 }
+fn voice<T: Smp>(v: &mut MV, bl: &[T], br: &[T], stereo: bool, q: &Blk, l: &mut [f32], r: &mut [f32]) {
+    let last = bl.len() as i64 - 1; let at = |x: &[T], o: i64| x[o.clamp(0, last) as usize].f(); let hm = |x: &[T], k: i64, f: f32| hermite(at(x, k - 1), at(x, k), at(x, k + 1), at(x, k + 2), f);
+    let rate = v.rate * q.vib; let lp = v.z.lp.1 > 0.0; let ll = v.z.lp.1 - v.z.lp.0; let fl = v.cut < 19500.0; let fg = Svf::g(v.cut.clamp(60.0, 19500.0), q.sr); v.age += l.len();
+    for i in 0..l.len() {
+        if lp { while v.pos >= v.z.lp.1 { v.pos -= ll; } } else if v.pos >= v.z.end - 1.0 { v.e = Env { v: 0.0, st: 2 }; break; }
+        let mut e = v.e.run(q.a, q.d, if v.one { 1.0 } else { q.s }, q.rel) * v.g * q.g; let rem = (v.z.end - v.pos) as f32; if !lp && rem < 256.0 { e *= rem / 256.0; }
+        let k = v.pos as i64; let f = (v.pos - k as f64) as f32; let mut x = hm(bl, k, f); let mut y = if stereo { hm(br, k, f) } else { x };
+        if fl { x = v.f[0].run(x, fg, 1.2).0; y = if stereo { v.f[1].run(y, fg, 1.2).0 } else { x }; }
+        if stereo { let (m, sd) = ((x + y) * 0.5, (x - y) * 0.5 * q.w); x = m + sd; y = m - sd; }
+        l[i] += x * e; r[i] += y * e; v.pos += rate;
+    }
+}
 impl Inst for Multi {
-    fn sample(&mut self, b: Option<Rc<Buf>>) { self.b = b.into_iter().collect(); self.v.clear(); }
-    fn add_sample(&mut self, b: Rc<Buf>) { self.b.push(b); }
+    fn sample(&mut self, b: Option<Rc<Buf>>) { self.b = b.into_iter().map(Take::F).collect(); self.v.clear(); }
+    fn part(&mut self, i: usize, b: Take) { if i < 4096 { if self.b.len() <= i { self.b.resize(i + 1, Take::None); } self.b[i] = b; } }
     fn zones(&mut self, z: &[f64]) {
-        self.v.clear(); self.z = z.chunks_exact(16).map(|z| Zone { k: (z[0] as i32, z[1] as i32), vl: (z[2] as f32, z[3] as f32), root: z[4] as f32 - z[5] as f32 * 0.01, gain: z[6] as f32, st: z[7].max(0.0), end: z[8], lp: (z[9], z[10]), rr: z[11] as u32, rrn: (z[12] as u32).max(1), choke: z[13] as i32, one: z[14] > 0.5, tune: z[5] as f32 * 0.01, b: z[15].max(0.0) as usize }).collect();
+        self.v.clear(); self.z = z.chunks_exact(ZONE).map(|z| Zone { k: (z[0] as i32, z[1] as i32), vl: (z[2] as f32, z[3] as f32), root: z[4] as f32 - z[5] as f32 * 0.01, gain: z[6] as f32, st: z[7].max(0.0), end: z[8], lp: (z[9], z[10]), rr: z[11] as u32, rrn: (z[12] as u32).max(1), choke: z[13] as i32, one: z[14] > 0.5, tune: z[5] as f32 * 0.01, b: z[15].max(0.0) as usize, rel: z[16] > 0.5 }).collect();
+        self.play.reserve(64); self.v.reserve(MAXV * 2);
     }
     fn on(&mut self, n: i32, vel: f32, p: &[f32]) {
         let vm = vel.clamp(0.0, 1.0) * 127.0; let c = { let c = &mut self.rr[(n & 127) as usize]; let o = *c; *c = c.wrapping_add(1); o };
-        let hum = p[11] * 0.01; let mono = p[13] > 0.5; let hit = |z: &Zone| n >= z.k.0 && n <= z.k.1 && vm >= z.vl.0 - 0.5 && vm < z.vl.1 + 0.5 && c % z.rrn == z.rr;
+        let hum = p[11] * 0.01; let mono = p[13] > 0.5; self.p = [p[7] + p[8] * 0.01, p[4]];
         // a retriggered key releases its previous voice, as a damper or a re-bow would; choke groups cut fast
         for v in &mut self.v { if !v.one && (mono || v.n == n) { v.e.st = 2; } }
-        for z in &self.z { if z.choke > 0 && hit(z) { for v in &mut self.v { if v.z.choke == z.choke { v.e.st = 3; } } } }
-        for i in 0..self.z.len() {
-            let z = self.z[i]; if !hit(&z) { continue; } let Some(b) = self.b.get(z.b) else { continue }; let len = b.l.len() as f64; if z.st >= len { continue; }
-            if self.v.len() >= MAXV * 2 { self.v.remove(0); }
-            let r = |x: &mut Rng| x.next(); let semi = if z.one { z.tune } else { n as f32 - z.root } + p[7] + p[8] * 0.01 + r(&mut self.rng) * hum * 0.05;
-            let dy = p[5] * 0.01; let g = z.gain * (1.0 - dy + dy * vel.max(0.02).powf(1.3)) * (1.0 + r(&mut self.rng) * hum * 0.12);
-            let cut = p[4] * ((1.0 - vel) * -p[6] * 0.04).exp2();
-            self.v.push(MV { n, z: Zone { end: z.end.min(len), lp: if z.lp.1 > z.lp.0 && z.lp.1 <= len { z.lp } else { (0.0, 0.0) }, ..z }, pos: z.st, rate: (semi / 12.0).exp2() as f64 * (b.sr / self.sr) as f64, g, e: Env::new(), cut, f: Default::default(), one: z.one });
+        self.pick(n, vm, c);
+        for i in 0..self.play.len() { let c = self.z[self.play[i]].choke; if c > 0 { for v in &mut self.v { if v.z.choke == c { v.e.st = 3; } } } }
+        let cut = p[4] * ((1.0 - vel) * -p[6] * 0.04).exp2(); let q = p[5] * 0.01; let dy = 1.0 - q + q * vel.max(0.02).powf(1.3);
+        for i in 0..self.play.len() {
+            let z = self.z[self.play[i]]; let semi = if z.one { z.tune } else { n as f32 - z.root } + self.p[0] + self.rng.next() * hum * 0.05;
+            let g = z.gain * dy * (1.0 + self.rng.next() * hum * 0.12); self.start(z, n, g, semi, cut, dy);
         }
     }
-    fn off(&mut self, n: i32) { for v in &mut self.v { if v.n == n && !v.one && v.e.st < 2 { v.e.st = 2; } } }
+    fn off(&mut self, n: i32) {
+        let mut held: Option<(f32, usize)> = None; for v in &mut self.v { if v.n == n && !v.one && v.e.st < 2 { v.e.st = 2; held = Some((v.dy, v.age)); } }
+        // the mechanical sound of letting go, softer the longer the note has already decayed
+        let Some((dy, age)) = held else { return }; let dy = dy * (-(age as f32) / self.sr * 0.35).exp().max(0.25); let c = self.rr[(n & 127) as usize].wrapping_sub(1);
+        for i in 0..self.z.len() { let z = self.z[i]; if z.rel && n >= z.k.0 && n <= z.k.1 && c % z.rrn == z.rr && self.has(&z) { let semi = n as f32 - z.root + self.p[0]; self.start(z, n, z.gain * dy, semi, self.p[1], dy); break; } }
+    }
     fn kill(&mut self) { self.v.clear(); }
     fn run(&mut self, p: &[f32], l: &mut [f32], r: &mut [f32], _: f32) {
-        if self.b.is_empty() || self.v.is_empty() { return; } let sr = self.sr; let (a, d, s, rl) = ((1000.0 / (p[0] * sr)).min(0.1), etc(p[1], sr), p[2] * 0.01, etc(p[3], sr)); let fast = etc(12.0, sr);
-        let g = db2lin(p[14]); let w = p[12] * 0.01; self.lfo = (self.lfo + p[10] / sr * l.len() as f32).fract(); let vib = ((self.lfo * std::f32::consts::TAU).sin() * p[9] / 1200.0).exp2() as f64;
+        if self.v.is_empty() { return; } let sr = self.sr; self.lfo = (self.lfo + p[10] / sr * l.len() as f32).fract(); let rl = etc(p[3], sr);
+        let mut q = Blk { a: (1000.0 / (p[0] * sr)).min(0.1), d: etc(p[1], sr), s: p[2] * 0.01, rel: rl, g: db2lin(p[14]), w: p[12] * 0.01, vib: ((self.lfo * std::f32::consts::TAU).sin() * p[9] / 1200.0).exp2() as f64, sr };
         for v in &mut self.v {
-            let b = &self.b[v.z.b]; let (bl, br) = (&b.l, b.right()); let last = bl.len() as i64 - 1; let at = |x: &[f32], o: i64| x[o.clamp(0, last) as usize]; let stereo = !b.r.is_empty();
-            let rate = v.rate * vib; let lp = v.z.lp.1 > 0.0; let ll = v.z.lp.1 - v.z.lp.0; let fl = v.cut < 19500.0; let fg = Svf::g(v.cut.clamp(60.0, 19500.0), sr); let rel = if v.e.st == 3 { fast } else { rl };
-            for i in 0..l.len() {
-                if lp { while v.pos >= v.z.lp.1 { v.pos -= ll; } } else if v.pos >= v.z.end - 1.0 { v.e = Env { v: 0.0, st: 2 }; break; }
-                let mut e = v.e.run(a, d, if v.one { 1.0 } else { s }, rel) * v.g * g; let rem = (v.z.end - v.pos) as f32; if !lp && rem < 256.0 { e *= rem / 256.0; }
-                let k = v.pos as i64; let f = (v.pos - k as f64) as f32;
-                let mut x = hermite(at(bl, k - 1), at(bl, k), at(bl, k + 1), at(bl, k + 2), f); let mut y = if stereo { hermite(at(br, k - 1), at(br, k), at(br, k + 1), at(br, k + 2), f) } else { x };
-                if fl { x = v.f[0].run(x, fg, 1.2).0; y = if stereo { v.f[1].run(y, fg, 1.2).0 } else { x }; }
-                if stereo { let (m, sd) = ((x + y) * 0.5, (x - y) * 0.5 * w); x = m + sd; y = m - sd; }
-                l[i] += x * e; r[i] += y * e; v.pos += rate;
-            }
+            q.rel = if v.e.st == 3 { etc(12.0, sr) } else { rl };
+            match self.b.get(v.z.b) { Some(Take::F(b)) => voice(v, &b.l, b.right(), !b.r.is_empty(), &q, l, r), Some(Take::I(b)) => voice(v, &b.l, if b.r.is_empty() { &b.l } else { &b.r }, !b.r.is_empty(), &q, l, r), _ => v.e = Env { v: 0.0, st: 2 } }
         }
         self.v.retain(|v| !(v.e.st >= 2 && v.e.v < 1e-4));
     }

@@ -1,9 +1,9 @@
 // Live audio: AudioContext, worklet, project→engine synchronisation, recording and MIDI input.
 import { FX, INST, wasmBytes, pval } from './catalog';
 import { media, onMedia, SR, addMedia } from './media';
-import { S, track, nid, toast } from './store';
+import { S, track, nid, toast, toasts } from './store';
 import { b2s, s2b, barLen, clipEnd } from './time';
-import { zonesOf, libsOf, libBuf, isLibBuf, onLib, inUse, projectLibs, ensureLib, loading, failed } from './library';
+import { zonesOf, padsOf, partsOf, partBytes, libInst, libBuf, isLibBuf, onLib, inUse, wanted, pcmOf, loadPart, ensureLib, loading, failed, PCM_CAP, type Pcm } from './library';
 import type { Call, Project, Track, Id, Clip, Take } from './types';
 declare const __WORKLET__: string;
 
@@ -40,7 +40,7 @@ const routeCall = (t: Track): Call => ['track_route', [t.id, t.out, null], F(t.s
 const fxOf = (t: Track) => t.frozen ? [] : t.fx;
 const fxSync = (t: Track): Call => ['fx_sync', [t.id, null], F(fxOf(t).flatMap(f => [f.uid, FX.findIndex(k => k.id === f.type), f.on ? 1 : 0, f.sc])), 4];
 const fxPrm = (t: Track, f: Track['fx'][0]): Call => ['fx_params', [t.id, f.uid, null], F(FX.find(k => k.id === f.type)!.params.map(d => pval(d, f.params))), 1];
-function srcCalls(t: Track): Call[] { const i = t.inst!; if (i.type === 'sampler') return [['inst_sample', [t.id, i.sample || 0], null, 1]]; if (i.type !== 'multi') return []; const { bufs, zones } = zonesOf(i); return [['inst_sample', [t.id, bufs[0] || 0], null, 1], ...bufs.slice(1).map(b => ['inst_add_sample', [t.id, b], null, 1] as Call), ['inst_zones', [t.id, null], F(zones), 16]]; }
+function srcCalls(t: Track): Call[] { const i = t.inst!; if (i.type === 'sampler') return [['inst_sample', [t.id, i.sample || 0], null, 1]]; if (i.type !== 'multi') return []; const { bufs, zones } = zonesOf(i); return [['inst_sample', [t.id, 0], null, 1], ...bufs.map((b, k) => ['inst_part', [t.id, k, b], null, 1] as Call), ['inst_zones', [t.id, null], F(zones), 17]]; }
 const instPrm = (t: Track): Call => ['inst_params', [t.id, null], F(INST.find(k => k.id === t.inst!.type)!.params.map(d => pval(d, t.inst!.params))), 1];
 const instBufs = (t: Track): Id[] => t.inst ? [...(t.inst.sample ? [t.inst.sample] : []), ...Object.values(t.inst.pads || {}).filter((x): x is number => typeof x === 'number')] : [];
 const instCalls = (t: Track): Call[] => t.inst && !t.frozen ? [['track_inst', [t.id, INST.findIndex(k => k.id === t.inst!.type)], null, 1], instPrm(t), ...srcCalls(t)] : [];
@@ -53,7 +53,7 @@ export function allCalls(p: Project): Call[] {
   return o;
 }
 export const usedBufs = (p: Project) => [...new Set(p.tracks.flatMap(t => [...t.clips.filter(c => c.kind === 'audio').flatMap(c => [c.buf, ...(c.takes || []).map(k => k.buf)]), ...instBufs(t), ...(t.frozen ? [t.frozen.buf] : [])]))];
-export const heardBufs = (p: Project) => [...new Set(p.tracks.flatMap(t => t.frozen ? [t.frozen.buf] : [...t.clips.filter(c => c.kind === 'audio').map(c => c.buf), ...instBufs(t), ...libsOf(t.inst).map(libBuf)]))];
+export const heardBufs = (p: Project) => [...new Set(p.tracks.flatMap(t => t.frozen ? [t.frozen.buf] : [...t.clips.filter(c => c.kind === 'audio').map(c => c.buf), ...instBufs(t), ...padsOf(t.inst).map(libBuf)]))];
 function diff(a: Project, b: Project): Call[] {
   if (a.id !== b.id) return [...a.tracks.filter(t => t.id).map(t => ['track_del', [t.id], null, 1] as Call), ...allCalls(b)];
   const o: Call[] = []; const tm = a.tempo !== b.tempo || a.num !== b.num || a.den !== b.den; if (tm) o.push(tempoCall(b)); if (tm || a.loop !== b.loop) o.push(loopCall(b));
@@ -75,13 +75,21 @@ function diff(a: Project, b: Project): Call[] {
 const send = (calls: Call[]) => { if (node && calls.length) node.port.postMessage({ calls }); };
 export const call = (f: string, ...args: number[]) => send([[f, args, null, 1]]);
 function sendBuf(id: Id) { const m = media.get(id); if (!node || !m || sent.has(id)) return; sent.add(id); node.port.postMessage({ begin: id, n: m.ch[0].length, ch: m.ch.length, sr: m.sr }); const C = 1 << 18; m.ch.forEach((c, i) => { for (let k = 0; k < c.length; k += C) node!.port.postMessage({ chunk: c.slice(k, k + C), c: i }); }); node.port.postMessage({ end: id }); }
-S.onProject.push((a, b) => { if (!node) return; for (const id of heardBufs(b)) sendBuf(id); send(diff(a, b)); const heard = new Set(heardBufs(b)), keep = a.id !== b.id ? new Set([...usedBufs(b), ...heard]) : null; if (keep || a.tracks !== b.tracks) for (const id of [...sent]) if (keep ? !keep.has(id) : isLibBuf(id) && !heard.has(id) && id !== previewing) { sent.delete(id); call('buf_free', id); } });
-// recordings are fetched as soon as a track needs them, and handed to the engine when they arrive
+function sendPart(ref: string, m: Pcm) { const id = libBuf(ref); if (!node || sent.has(id)) return; sent.add(id); node.port.postMessage({ begin: id, n: m.ch[0].length, ch: m.ch.length, sr: m.sr, pcm: 1 }); const C = 1 << 18; m.ch.forEach((c, i) => { for (let k = 0; k < c.length; k += C) node!.port.postMessage({ pcm: c.slice(k, k + C), c: i }); }); node.port.postMessage({ end: id, pcm: 1 }); }
+/** every recording the project's instruments may use, whether or not it is loaded */
+const owned = (p: Project) => p.tracks.flatMap(t => { const l = !t.frozen && libInst(t.inst?.lib); return l ? partsOf(l).map(libBuf) : []; });
+S.onProject.push((a, b) => { if (!node) return; for (const id of heardBufs(b)) sendBuf(id); for (const r of wants(b)) { const m = !sent.has(libBuf(r)) && pcmOf(r); if (m) sendPart(r, m); } send(diff(a, b)); const heard = new Set([...heardBufs(b), ...owned(b)]), keep = a.id !== b.id ? new Set([...usedBufs(b), ...heard]) : null; if (keep || a.tracks !== b.tracks) for (const id of [...sent]) if (keep ? !keep.has(id) : isLibBuf(id) && !heard.has(id) && id !== previewing) { sent.delete(id); call('buf_free', id); } });
+// Recordings are fetched as soon as a track needs them and handed to the engine when they arrive, also in the middle of
+// playback. What the song plays comes first, then the rest of the instrument on the selected track, within a memory budget.
 let previewing: Id = 0; inUse.f = () => new Set([...heardBufs(S.p), previewing]);
-const pull = () => { for (const id of projectLibs(S.p)) if (!media.has(libBuf(id)) && !loading.has(id) && !failed.has(id)) ensureLib(id).catch(e => toast(e.message, 'err')); };
-S.onProject.push((a, b) => { if (a.id !== b.id) failed.clear(); if (a.tracks !== b.tracks) pull(); }); setTimeout(pull);
+const LIVE = 900e6; const wants = (p: Project) => { const o = [...new Set(p.tracks.flatMap(t => wanted(t)))]; const t = p.tracks.find(t => t.id === S.ui.track); if (t) { let n = o.reduce((a, r) => a + partBytes(r), 0); const has = new Set(o); for (const r of wanted(t, true)) if (!has.has(r) && (n += partBytes(r)) < LIVE) o.push(r); } return o; };
+const pull = () => { for (const id of new Set(S.p.tracks.filter(t => !t.frozen).flatMap(t => padsOf(t.inst)))) if (!media.has(libBuf(id)) && !loading.has(id) && !failed.has(id)) ensureLib(id).catch(e => toast(e.message, 'err'));
+  let n = 0; for (const r of wants(S.p)) { n += partBytes(r); if (!node && n > PCM_CAP) break; if (sent.has(libBuf(r)) || loading.has(r) || failed.has(r)) continue; const m = pcmOf(r); if (m) { if (node) { sendPart(r, m); attach(r); } } else loadPart(r).catch(e => { if (!toasts.some(t => t.msg === e.message)) toast(e.message, 'err'); }); } };
+/** connects a recording that has just reached the engine to the instruments that use it */
+const attach = (ref: string) => { const id = libBuf(ref); send(S.p.tracks.filter(t => !t.frozen && t.inst?.type === 'multi').flatMap(t => { const l = libInst(t.inst!.lib), o: Call[] = []; if (l && ref.split('/')[0] === l.id) o.push(['inst_part', [t.id, partsOf(l).indexOf(ref), id], null, 1]); if (padsOf(t.inst).includes(ref)) zonesOf(t.inst!).bufs.forEach((b, k) => { if (b === id) o.push(['inst_part', [t.id, k, id], null, 1]); }); return o; })); };
+S.onProject.push((a, b) => { if (a.id !== b.id) failed.clear(); if (a.tracks !== b.tracks) pull(); }); setTimeout(pull); let lastTrack: Id = -1; S.subs.add(() => { if (S.ui.track !== lastTrack) { lastTrack = S.ui.track; pull(); } });
 export const retryLibs = () => { failed.clear(); pull(); S.notify(); };
-onLib.push((buf, id) => { if (node && media.has(buf)) { const ts = S.p.tracks.filter(t => !t.frozen && libsOf(t.inst).includes(id)); if (ts.length) { sendBuf(buf); send(ts.flatMap(srcCalls)); } } S.notify(); });
+onLib.push((buf, id) => { if (node) { const m = pcmOf(id); if (m) { if (wants(S.p).includes(id)) { sendPart(id, m); attach(id); } } else if (media.has(buf) && heardBufs(S.p).includes(buf)) { sendBuf(buf); attach(id); } } S.notify(); });
 
 // ── context ──
 export function ensure(): Promise<void> {
@@ -91,7 +99,7 @@ export function ensure(): Promise<void> {
     const n = new AudioWorkletNode(ctx, 'soniq', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [2], channelCount: 2, channelCountMode: 'explicit', channelInterpretation: 'speakers', processorOptions: { wasm: wasmBytes } });
     n.port.onmessage = e => onMsg(e.data); n.onprocessorerror = () => { toast('מנוע האודיו נעצר בלתי צפוי ומופעל מחדש', 'err'); node = null; starting = null; sent.clear(); live.playing = false; ensure(); }; n.connect(ctx.destination); node = n;
     const sink = localStorage.getItem('soniq.out'); if (sink && (ctx as any).setSinkId) (ctx as any).setSinkId(sink).catch(() => { });
-    for (const id of heardBufs(S.p)) sendBuf(id); send(allCalls(S.p)); call('set_metro', S.ui.metro ? 0.5 : 0); if (live.cursor) call('seek', live.cursor * SR); await ctx.resume(); initMidi();
+    for (const id of heardBufs(S.p)) sendBuf(id); for (const r of wants(S.p)) { const m = pcmOf(r); if (m) sendPart(r, m); } send(allCalls(S.p)); pull(); call('set_metro', S.ui.metro ? 0.5 : 0); if (live.cursor) call('seek', live.cursor * SR); await ctx.resume(); initMidi();
   })();
 }
 export const setOutput = async (id: string) => { localStorage.setItem('soniq.out', id); await ensure(); await (ctx as any).setSinkId?.(id); };

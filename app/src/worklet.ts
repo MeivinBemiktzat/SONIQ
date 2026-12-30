@@ -6,9 +6,10 @@ class Soniq extends AudioWorkletProcessor {
     super(); this.h = new WasmHost(o.processorOptions.wasm, sampleRate);
     this.port.onmessage = e => { const m = e.data;
       if (m.calls) for (const c of m.calls) this.h.call(c);
-      else if (m.begin) this.h.x.buf_begin(m.begin, m.n, m.ch, m.sr);
+      else if (m.begin) this.h.x[m.pcm ? 'pcm_begin' : 'buf_begin'](m.begin, m.n, m.ch, m.sr);
+      else if (m.pcm && !m.end) this.h.chunk16(m.c, m.pcm);
       else if (m.chunk) this.h.chunk(m.c, m.chunk);
-      else if (m.end) { this.h.x.buf_end(); this.port.postMessage({ loaded: m.end }); }
+      else if (m.end) { this.h.x[m.pcm ? 'pcm_end' : 'buf_end'](); this.port.postMessage({ loaded: m.end }); }
       else if ('rec' in m) { if (this.rec && !m.rec) this.flush(); this.rec = m.rec; if (!m.rec) this.port.postMessage({ recEnd: 1 }); }
       else if (m.quit) this.alive = false;
     };

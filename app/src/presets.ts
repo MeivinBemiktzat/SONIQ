@@ -1,3 +1,4 @@
+import { SYNTHS } from './synths';
 type PP = Record<string, number>;
 export const FX_PRESETS: Record<string, Record<string, PP>> = {
   eq: { 'קול ברור': { on1: 1, freq1: 85, gain3: -2.5, freq3: 280, q3: 1.1, gain5: 1.5, freq5: 3200, gain7: 2.5, freq7: 9500 }, 'ניקוי בוציות': { on1: 1, freq1: 40, gain3: -4, freq3: 300, q3: 1 }, 'טלפון': { on1: 1, freq1: 400, q1: 1.2, on8: 1, freq8: 3200, q8: 1.2, gain5: 5, freq5: 1500 }, 'קיק עמוק': { gain2: 4, freq2: 60, gain4: -5, freq4: 380, q4: 1.4, gain6: 3, freq6: 3800 }, 'אוויר': { gain7: 4, freq7: 12000 }, 'חיתוך נמוכים': { on1: 1, freq1: 100 }, 'מאסטר עדין': { on1: 1, freq1: 25, gain2: 0.8, freq2: 90, gain3: -0.8, freq3: 300, gain7: 1.2, freq7: 11000 } },
@@ -14,6 +15,7 @@ export const INST_PRESETS: Record<string, Record<string, PP>> = {
   organ: { 'חם': {}, 'מלא': { b1: 100, b2: 80, b3: 100, b4: 90, b5: 70, b6: 80, b7: 50, b8: 50, b9: 70, rot: 6.5, drive: 8, gain: -14 }, 'חליל': { b1: 0, b2: 0, b3: 100, b4: 35, b5: 0, b6: 0, b9: 0, perc: 0, click: 0, rdep: 10, drive: 0, gain: -6 } },
   pluck: { 'גיטרה אקוסטית': {}, 'גיטרת ניילון': { bright: 30, body: 60, decay: 65, pick: 25 }, 'עוד': { bright: 45, dbl: 70, decay: 45, body: 70, pick: 12, oct: -1 }, 'נבל': { bright: 62, body: 25, decay: 88, r: 1800, pick: 40 }, 'בס פריטה': { oct: -1, bright: 28, body: 30, decay: 72, pick: 20, gain: 1 }, 'מנדולינה': { bright: 80, dbl: 100, decay: 42, body: 40, pick: 10 }, 'צימבלום': { bright: 88, dbl: 100, decay: 74, body: 50, r: 1500, pick: 8 } },
   drums: { 'אקוסטי': {}, 'אלקטרוני 808': { kit: 1, decay: 120 }, 'האוס 909': { kit: 2 }, 'לו-פיי': { kit: 3, tone: 25 }, 'כלי הקשה': { kit: 4 } }, sampler: { 'כרומטי': {}, 'פרוסות': { mode: 1 }, 'מכה בודדת': { mode: 2 } } };
+for (const k in SYNTHS) INST_PRESETS[k] = { ...INST_PRESETS[k], ...SYNTHS[k] };
 /** Multi-effect chains */
 export const CHAINS: Record<string, { name: string; fx: [string, PP][] }> = {
   voice: { name: 'קול לקריינות', fx: [['dehum', { harm: 2 }], ['denoise', { amount: 10 }], ['eq', FX_PRESETS.eq['קול ברור']], ['deesser', {}], ['leveler', FX_PRESETS.leveler['קריינות']], ['comp', FX_PRESETS.comp['קריינות צפופה']], ['limiter', { ceil: -2 }]] },

@@ -4,7 +4,8 @@ import numpy as np
 SR = 48000
 OUT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 CACHE = os.environ.get('SONIQ_CACHE') or os.path.expanduser('~/.cache/soniq-library')
-CC0 = 'CC0-1.0'
+CC0 = 'CC0-1.0'; BY3 = 'CC-BY-3.0'; BY4 = 'CC-BY-4.0'; FREE = 'Unrestricted'
+KA = lambda n, title: (title, 'Karoryfer Lecolds', CC0, 'https://github.com/sfzinstruments/karoryfer.' + n, 'git', 'sfzinstruments/karoryfer.' + n)
 # id: (title, author, licence, page, kind, location)
 SOURCES = {
     'vcsl': ('Versilian Community Sample Library', 'Versilian Studios', CC0, 'https://github.com/sgossner/VCSL', 'git', 'sgossner/VCSL@7f9e4b50cf48d03092cbcb8091c77bc67cd81409'),
@@ -23,6 +24,18 @@ SOURCES = {
     'beats': ('Free Drum Samples', 'Boochi44, Michael Fischer', CC0, 'https://github.com/Boochi44/free-drum-samples', 'git', 'Boochi44/free-drum-samples'),
     'ambience': ('Mangarr Sounds', 'Freesound contributors, Kenney', CC0, 'https://github.com/Asion001/mangarr-sounds', 'zip', 'https://github.com/Asion001/mangarr-sounds/releases/latest/download/mangarr-{}.zip'),
     'freepats': ('FreePats', 'FreePats project and contributors', CC0, 'https://freepats.zenvoid.org', 'archive', ''),
+    'salamander': ('Salamander Grand Piano V3', 'Alexander Holm', BY3, 'https://github.com/sfzinstruments/SalamanderGrandPiano', 'git', 'sfzinstruments/SalamanderGrandPiano'),
+    'derek': ('Piano do Derek', 'Derek Nux', BY4, 'https://github.com/dereknux/piano-do-derek', 'git', 'dereknux/piano-do-derek'),
+    'metaopen': ('Meta Open Sound', 'Meta', CC0, 'https://github.com/facebookincubator/Meta-open-sound', 'git', 'facebookincubator/Meta-open-sound'),
+    'epianos': ('E-Pianos', 'Greg Sullivan', BY3, 'https://github.com/sfzinstruments/GregSullivan.E-Pianos', 'git', 'sfzinstruments/GregSullivan.E-Pianos'),
+    'rhodes3c': ('jRhodes3c', 'Jeff Learman', BY4, 'https://github.com/sfzinstruments/jlearman.jRhodes3c', 'git', 'sfzinstruments/jlearman.jRhodes3c'),
+    'shiny': KA('shinyguitar', 'Shinyguitar'), 'gtrs': KA('black-and-green-guitars', 'Black And Green Guitars'), 'basses': KA('black-and-blue-basses', 'Black And Blue Basses'),
+    'pasta': KA('pastabass', 'Pastabass'), 'swag': KA('swagbass', 'Swagbass'), 'weresax': KA('weresax', 'Weresax'), 'bearsax': KA('bear-sax', 'Bear Sax'), 'wartuba': KA('war-tuba', 'War Tuba'),
+    'unruly': KA('unruly-drums', 'Unruly Drums'), 'frankensnare': KA('frankensnare', 'Frankensnare'),
+    'drs': ('DRSKit', 'DrumGizmo team, Jes Eiler', BY4, 'https://github.com/sfzinstruments/DrumGizmo.DRSKit', 'git', 'sfzinstruments/DrumGizmo.DRSKit'),
+    'muldjord': ('MuldjordKit', 'DrumGizmo team, Lars Muldjord', BY4, 'https://github.com/sfzinstruments/DrumGizmo.MuldjordKit', 'git', 'sfzinstruments/DrumGizmo.MuldjordKit'),
+    'iowa': ('Musical Instrument Samples', 'University of Iowa Electronic Music Studios (Lawrence Fritts)', FREE, 'https://theremin.music.uiowa.edu/MIS.html', 'pages', 'https://theremin.music.uiowa.edu/'),
+    'freesound': ('Freesound (הקלטות CC0 בלבד)', 'משתתפי Freesound', CC0, 'https://huggingface.co/datasets/benjamin-paine/freesound-laion-640k', 'rows', ''),
     'groove': ('Groove MIDI Dataset', 'Google Magenta (Gillick et al.)', 'CC-BY-4.0', 'https://magenta.tensorflow.org/datasets/groove', 'zip', 'https://storage.googleapis.com/magentadata/datasets/groove/groove-v1.0.0-midionly.zip'),
 }
 def sh(*a, **k): return subprocess.run(a, check=True, capture_output=True, **k).stdout
@@ -42,8 +55,20 @@ def repo(src):
         fs = sh('git', '-C', d, '-c', 'core.quotepath=off', 'ls-tree', '-r', '--name-only', c, env=env).decode().split('\n')
         json.dump([name, c, [f for f in fs if f]], open(meta, 'w'))
     _ls[src] = tuple(json.load(open(meta))); return _ls[src]
-def files(src): return repo(src)[2]
+_io = {}
+def iowa():
+    """Sound files linked from the instrument pages of the University of Iowa collection: path -> url"""
+    if _io: return _io
+    base = SOURCES['iowa'][5]; page = lambda n: open(curl(base + n, f'{CACHE}/iowa/{n.replace("/", "_")}'), errors='replace').read()
+    for n in sorted(set(re.findall(r'href="(M[Ii][Ss][^"/]*\.html|MIS-Pitches-2012/[^"]*\.html)"', page('MIS.html')))):
+        for u in re.findall(r'href="([^"]*\.aiff?)"', page(n), re.I):
+            u = urllib.parse.urljoin(base + n, u.replace(' ', '%20'))
+            if '/sound%20files/' in u and '.mono.' not in u: _io[urllib.parse.unquote(u.split('/sound%20files/')[1])] = u
+    return _io
+def files(src): return list(iowa()) if src == 'iowa' else repo(src)[2]
 def get(src, paths):
+    if src == 'iowa':
+        with cf.ThreadPoolExecutor(6) as ex: return list(ex.map(lambda p: curl(iowa()[p], f'{CACHE}/raw/iowa/{p}'), paths))
     name, c, _ = repo(src); url = lambda p: f'https://raw.githubusercontent.com/{name}/{c}/{urllib.parse.quote(p)}'
     with cf.ThreadPoolExecutor(12) as ex: list(ex.map(lambda p: curl(url(p), f'{CACHE}/raw/{src}/{p}'), dict.fromkeys(paths)))
     return [f'{CACHE}/raw/{src}/{p}' for p in paths]
@@ -92,3 +117,36 @@ def pitch(x):
 NOTE = {'C': 0, 'D': 2, 'E': 4, 'F': 5, 'G': 7, 'A': 9, 'B': 11}
 def note(s):
     m = re.fullmatch(r'([A-Ga-g])([#b]?)(-?\d)', s); return NOTE[m[1].upper()] + {'#': 1, 'b': -1, '': 0}[m[2]] + 12 * (int(m[3]) + 1)
+
+def rumble(x, hz):
+    """Removes everything below a frequency (stand noise and rumble of the recording room)"""
+    n = 1 << int(np.ceil(np.log2(len(x) + SR // 4))); f = np.fft.rfft(x, n, axis=0); q = np.fft.rfftfreq(n, 1 / SR); f *= np.clip((q / hz - .7) / .3, 0, 1)[:, None] ** 2; return np.fft.irfft(f, n, axis=0)[:len(x)].astype(np.float32)
+def split_run(x, roots):
+    """Cut a recording of consecutive notes into {root: note}. Pauses find the cuts, and the measured pitch names each note."""
+    m = x.mean(1); w = 480; e = np.sqrt(np.add.reduceat(m ** 2, np.arange(0, len(m), w)) / w) + 1e-9; db = 20 * np.log10(e / e.max()); best = {}
+    for thr in (-34, -40, -28, -46, -52, -24, -20):
+        on = db > thr; ed = np.flatnonzero(np.diff(np.r_[0, on.astype(int), 0])).reshape(-1, 2).tolist(); seg = []
+        for a, b in ed:
+            if seg and a - seg[-1][1] < 14: seg[-1][1] = b
+            else: seg.append([a, b])
+        seg = [q for q in seg if q[1] - q[0] >= 12]; out = {}; cut = [q[0] for q in seg] + [len(e)]; take = lambda i: x[max(0, cut[i] * w - 960):max(0, cut[i + 1] * w - 960) if i + 1 < len(seg) else len(x)]
+        ps = [pitch(take(i)) for i in range(len(seg))]
+        if len(seg) == len(roots):
+            d = [p - r for p, r in zip(ps, roots) if p is not None]; good = sum(abs(v - 12 * round(v / 12)) < .8 for v in d)
+            if good >= .6 * max(1, len(d)): return {r: take(i) for i, r in enumerate(roots)}
+        last = -1
+        for i, p in enumerate(ps):
+            if p is None: continue
+            c = [r for r in roots if abs((p - r) - 12 * round((p - r) / 12)) < .5 and r > last and abs(p - r) < 13]
+            if c: out[c[0]] = take(i); last = c[0]
+        if len(out) > len(best): best = out
+    return best
+_ir = {}
+def room(x, wet):
+    """Places a recording made in an anechoic chamber in a small, natural room. Returns stereo."""
+    if not _ir:
+        r = np.random.default_rng(5); n = int(.7 * SR); t = np.arange(n) / SR; ir = r.standard_normal((n, 2)) * np.exp(-t / .11)[:, None]; k = np.exp(-np.arange(64) / 7.); k /= k.sum(); ir = np.stack([np.convolve(ir[:, c], k)[:n] for c in (0, 1)], 1); ir[:int(.006 * SR)] = 0
+        for d, a, c in ((.009, 7, 0), (.013, 7, 1), (.019, 5, 1), (.024, 5, 0), (.031, 4, 0), (.037, 4, 1)): ir[int(d * SR), c] += a * np.abs(ir).max()
+        _ir['x'] = ir / np.sqrt((ir ** 2).sum(0))
+    x = np.repeat(x, 2, 1) if x.shape[1] == 1 else x; m = x.mean(1); n = 1 << int(np.ceil(np.log2(len(m) + len(_ir['x'])))); f = np.fft.rfft(m, n); L = len(m) + len(_ir['x']); y = np.stack([np.fft.irfft(f * np.fft.rfft(_ir['x'][:, c], n), n)[:L] for c in (0, 1)], 1); y[:len(x)] += x / max(wet, 1e-6)
+    return (y * wet).astype(np.float32)

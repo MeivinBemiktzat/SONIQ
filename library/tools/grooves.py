@@ -39,9 +39,9 @@ def main():
             if w and (best is None or q > best[0]): best = (q, w)
             if s > 60: break
         if not best or len(best[1]) < (4 if fill else 16): continue
-        k = (g, fill); lim = 12 if fill else (18 if g in ('rock', 'funk', 'jazz', 'hiphop', 'latin') else 10)
-        if per.get(k, 0) >= lim or (r['session'], r['style'], fill) in seen: continue
-        seen.add((r['session'], r['style'], fill)); per[k] = per.get(k, 0) + 1
+        k = (g, fill); lim = 30 if fill else (60 if g in ('rock', 'funk', 'jazz', 'hiphop', 'latin') else 30)
+        if per.get(k, 0) >= lim or (r['session'], r['style'], fill, tuple(best[1][:12])) in seen: continue
+        seen.add((r['session'], r['style'], fill, tuple(best[1][:12]))); per[k] = per.get(k, 0) + 1
         ns = [x for t, n, v in best[1] for x in (max(0, round(t * 96)), MAP.get(n, n), v)]
         out.append(dict(id=f"g{r['id'].replace('/', '-')}", name=f"{ST[g]}{' מעבר' if fill else ''} {per[k]}", style=ST[g], bpm=int(r['bpm']), beats=bars * L, num=num, den=den, fill=int(fill), n=ns))
     json.dump(out, open(f'{CACHE}/meta/grooves.json', 'w'), ensure_ascii=False); print(len(out), 'grooves', per)

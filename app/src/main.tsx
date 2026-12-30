@@ -1,3 +1,4 @@
+import * as lib from './library';
 import { render, options } from 'preact';
 import { S, toast } from './store';
 import './speech';
@@ -11,7 +12,7 @@ import { media } from './media';
 import { FX, INST } from './catalog';
 // Preact 11 no longer appends px to numeric styles
 const UNIT = /^(flex|opacity|zIndex|order|fontWeight|lineHeight|--)/; const pv = options.vnode; options.vnode = v => { const s = typeof v.type === 'string' && (v.props as any)?.style; if (s && typeof s === 'object') { const o: any = {}; for (const k in s) o[k] = typeof s[k] === 'number' && !UNIT.test(k) ? s[k] + 'px' : s[k]; (v.props as any).style = o; } pv?.(v); };
-(window as any).soniq = { S, run: cmds.run, CMDS: cmds.CMDS, engine, ai, media, FX, INST };
+(window as any).soniq = { S, run: cmds.run, CMDS: cmds.CMDS, engine, ai, media, FX, INST, lib };
 render(<App />, document.getElementById('app')!);
 const last = (() => { try { return localStorage.getItem('soniq.last'); } catch { return null; } })();
 if (last) openLocal(last).catch(() => { });

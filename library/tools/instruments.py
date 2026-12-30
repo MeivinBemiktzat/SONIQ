@@ -1,5 +1,5 @@
 """Multisample instruments: selection rules + the zone builder."""
-import sys, traceback
+import sys, traceback, shutil
 from common import *
 FP = 'https://freepats.zenvoid.org/'; GH = 'https://github.com/freepats/'
 C = 'Chordophones/'; Z = C + 'Zithers/'; E_ = 'Aerophones/Edge-blown Aerophones/'; F_ = 'Aerophones/Free Aerophones/'; ID = 'Idiophones/'; ST = ID + 'Struck Idiophones/'; PL = ID + 'Plucked Idiophones/'; MB = 'Membranophones/Struck Membranophones/'
@@ -123,7 +123,20 @@ KITS = {
     'orchperc': ('הקשה תזמורתית', 'vcsl', dict(vels=4, rr=2), {36: (MB + r'Bass Drum 1/', {}), 38: (MB + r'Snare Drum, Modern 1/Snare2_HitSN', {}), 40: (MB + r'Snare Drum, Modern 2/Snare3M_HitSN', {}), 37: (MB + r'Snare Drum, Modern 3/Snare4_rimshot', {}), 39: (ST + r'Claps/Clap_', {}), 42: (ST + r'Hi-Hat Cymbal/HiHat_HitC', {}), 44: (ST + r'Hi-Hat Cymbal/HiHat_Close', {}), 46: (ST + r'Hi-Hat Cymbal/HiHat_HitO', {}), 49: (ST + r'Suspended Cymbal 1/susCymb1_hit', {}), 57: (ST + r'Clash Cymbals 1/cymbal_crash1_f', {}), 51: (ST + r'Suspended Cymbal 2/susCymb2_hit', {}), 52: (ST + r'Gong 1/gong_(2_)?f+\.', {}), 41: (MB + r'Tom 2/Stick/TomL_HitS', {}), 45: (MB + r'Tom 2/Mallet/TomL_HitM', {}), 48: (MB + r'Tom 1/Stick/TomH_HitS', {}), 54: (ST + r'Tambourine 1/Tamb1_Hit', {}), 56: (ST + r'Cowbells/Cowbell1_Hit', {}), 81: (ST + r'Triangles/Triangle1_Hit', {}), 75: (ST + r'Claves/Claves1', {}), 76: (ST + r'Woodblock/wood_click_', {}), 58: (ST + r'Vibraslap/', {}), 43: (MB + r'Timpani 1/Hit/Timpani1', {}), 47: (MB + r'Timpani 1/Hit/Timpani3', {}), 50: (MB + r'Timpani 1/Hit/Timpani5', {})}),
     'world': ('כלי הקשה מהעולם', 'vcsl', dict(vels=4, rr=2), {36: (ST + r'Cajon/Cajon_hit1', {}), 38: (ST + r'Cajon/Cajon_hit3', {}), 40: (ST + r'Cajon/Cajon_hit2', {}), 37: (MB + r'Darbuka/Darbuka_3', {}), 39: (ST + r'Claps/Clap_', {}), 42: (ST + r'Shaker, Small/.*ShakerHighFaster_Down', {}), 44: (ST + r'Shaker, Small/.*ShakerHighFaster_Up', {}), 46: (ST + r'Cabasa/Cabasa1_Hit', {}), 49: (ST + r'Bell Tree/Stroke', {}), 51: (ST + r'Agogo Bells/Agogo_High', {}), 53: (ST + r'Agogo Bells/Agogo_Low', {}), 41: (MB + r'Darbuka/Darbuka_1', {}), 45: (MB + r'Darbuka/Darbuka_2', {}), 48: (MB + r'Darbuka/Darbuka_4', {}), 50: (MB + r'Darbuka/Darbuka_5', {}), 54: (ST + r'Tambourine 2/Tamb2_Hit', {}), 56: (ST + r'Cowbells/Cowbell2', {}), 60: (MB + r'Bongos/BongoH_Hit1', {}), 61: (MB + r'Bongos/BongoL_Hit1', {}), 62: (MB + r'Conga/Quinto_Hit', {}), 63: (MB + r'Conga/Conga_Hit', {}), 64: (MB + r'Conga/Tumba_Hit', {}), 65: (MB + r'Frame Drum/HDrumS_Hit', {}), 66: (MB + r'Frame Drum/HDrumL', {}), 70: (ST + r'Shaker, Large/', {}), 73: (ST + r'Guiro/Guiro_Hit', {}), 74: (ST + r'Guiro/Guiro_Slow', {}), 75: (ST + r'Claves/Claves2', {}), 76: (ST + r'Woodblock/wood_click2', {})}),
 }
-DYN = {'ppp': 0, 'pp': 1, 'quiet': 1, 'p': 2, 'soft': 2, 'mp': 3, 'medium': 4, 'mf': 4, 'f': 5, 'loud': 6, 'ff': 6, 'fff': 7}
+DYN = {'ppp': 0, 'pp': 1, 'quiet': 1, 'p': 2, 'soft': 2, 'normal': 4, 'mp': 3, 'medium': 4, 'mf': 4, 'f': 5, 'loud': 6, 'ff': 6, 'fff': 7}
+from detailed import MORE, MORE_KITS
+INST.update(MORE); KITS.update(MORE_KITS)
+def cut(i, n): return round(127 * (i / n) ** .8)
+def by_rx(rule, key='rx'):
+    """Files chosen by a pattern with named groups: n = note name, m = MIDI number, k = key counted from the lowest A, n2 = last note of a run, v = dynamic, r = take, s = string"""
+    q = re.compile(rule[key]); out = []
+    for f in files(rule['src']):
+        m = q.search(f)
+        if not m: continue
+        g = m.groupdict(); nt = lambda t: note(re.sub(r'(?<=[A-Ga-g])s(?=-?\d)', '#', t)); root = int(g['m']) if g.get('m') else int(g['k']) + 20 if g.get('k') else nt(g['n']); v = g.get('v') or g.get('w') or '0'; r = g.get('r') or '0'; s = g.get('s')
+        hi = nt(g['n2']) if g.get('n2') else root; hi += 12 if hi < root else 0   # one name in the source gives the wrong octave
+        out.append(dict(file=f, root=root, hi=hi, vel=int(v) if v.isdigit() else DYN[v.lower()], rr=int(r), tune=0.0, fret=root - rule['open'][s] if s in rule.get('open', {}) else None, s=s))
+    return rule['src'], out
 def tags(name):
     """(velocity rank, round robin) from a file name"""
     t = re.split(r'[_\s.\-]', re.sub(r'\.\w+$', '', name)); v = r = None
@@ -209,34 +222,75 @@ def thin(zs, rule):
             r = sorted([q for q in z if q['vel'] == v], key=lambda q: q['rr'])[:rule.get('rr', 1)]
             for i, q in enumerate(r): out.append({**q, 'li': vi, 'ln': len(vs), 'ri': i, 'rn': len(r)})
     return out, keep
+PART = 95 * SR
 def layout(parts, zones, rule, id, name, cat, src, drum=False, log=''):
-    """Normalise, concatenate and encode. Each zone keeps its musical level in `gain`."""
-    mono = rule.get('mono') or all(is_mono(p) for p in parts); gap = np.zeros((1440, 1 if mono else 2), np.float32); buf = [gap]; at = len(gap)
-    pk = [float(np.abs(p).max()) + 1e-9 for p in parts]
+    """Normalise, concatenate and encode. Each zone keeps its musical level in `gain`. A long instrument becomes several files,
+    each holding one dynamic layer of one region of the keyboard, so a song loads only what it plays."""
+    mono = rule.get('mono') or all(is_mono(p) for p in parts); gap = np.zeros((1440, 1 if mono else 2), np.float32); own = [z for z in zones if not z.get('rel')]
+    pk = [float(np.abs(p).max()) + 1e-9 for p in parts]; lay = lambda z: z['li'] / z['ln']; nat = [z.get('pk', a) for z, a in zip(zones, pk)]
     # level of a layer = its median peak, so the velocity curve in the engine is the only dynamics control
-    if drum: ref = [max(pk[j] for j, q in enumerate(zones) if q['k'] == z['k'] and q['li'] == z['li']) for z in zones]
-    else: ref = [float(np.median([pk[j] for j, q in enumerate(zones) if q['li'] / q['ln'] == z['li'] / z['ln']])) for z in zones]
-    rows = []
-    for p, z, a, r in zip(parts, zones, pk, ref):
-        p = p.mean(1, keepdims=True) if mono else p; g = min(max(a / r, .4), 1.6) * .5 / .7
-        rows.append([z['lo'], z['hi'], z['lv'], z['hv'], z['root'], round(z.get('tune', 0), 1), round(g, 4), at, at + len(p), at + z['ls'] if z.get('le') else 0, at + z['le'] if z.get('le') else 0, z['ri'], z['rn'], z.get('choke', 0), 1 if drum else 0])
-        buf += [(p * (.7 / a)).astype(np.float32), gap]; at += len(p) + len(gap)
-    x = np.concatenate(buf); fn = f'i/{id}.opus'; kb = (80 if mono else 136) if not drum else (88 if mono else 144); size = encode(x, f'{OUT}/{fn}', kb)
-    meta = dict(id=id, name=name, cat=cat, src=src, file=fn, size=size, dur=round(len(x) / SR, 1), ch=x.shape[1], zones=rows, params=dict(a=rule.get('a', 1), r=rule.get('r', 250)), drum=int(drum))
-    os.makedirs(f'{CACHE}/meta', exist_ok=True); json.dump(meta, open(f'{CACHE}/meta/i-{id}.json', 'w'), ensure_ascii=False); print(f'{id:14} {len(rows):4} zones {meta["dur"]:6.1f}s {size / 1e6:5.2f}MB {"mono" if mono else "stereo"} {log}', flush=True)
+    if drum:
+        top = {z['k']: max(a for q, a in zip(zones, pk) if q['k'] == z['k']) for z in zones}; loud = max(top.values())
+        ref = [max(pk[j] for j, q in enumerate(zones) if q['k'] == z['k'] and q['li'] == z['li']) for z in zones]; bal = [(top[z['k']] / loud) ** .5 if rule.get('natural') else 1 for z in zones]
+    else: med = {lay(z): float(np.median([a for q, a in zip(zones, nat) if not q.get('rel') and lay(q) == lay(z)])) for z in own}; hi = max(med.values()); ref = [hi if z.get('rel') else med[lay(z)] for z in zones]; bal = [1] * len(zones)
+    order = sorted(range(len(zones)), key=lambda i: (zones[i].get('rel', 0), lay(zones[i]), zones[i]['k'] if drum else zones[i]['root'], zones[i]['ri'])); tot = sum(len(p) for p in parts); files_ = [[]]; n = 0; prev = None
+    for i in order:
+        k = (zones[i].get('rel', 0), lay(zones[i]))
+        if tot > 1.4 * PART and files_[-1] and (n + len(parts[i]) > PART or (k != prev and (n > .3 * PART or k[0]))): files_.append([]); n = 0
+        files_[-1].append(i); n += len(parts[i]) + 1440; prev = k
+    many = len(files_) > 1; rows = [None] * len(zones); size = 0; durs = []; kb = rule.get('kb') or ((80 if mono else 136) if not drum else (88 if mono else 144)); shutil.rmtree(f'{OUT}/i/{id}', ignore_errors=True)
+    if many and os.path.exists(f'{OUT}/i/{id}.opus'): os.remove(f'{OUT}/i/{id}.opus')
+    for fi, idx in enumerate(files_):
+        buf = [gap]; at = len(gap)
+        for i in idx:
+            p, z, a = parts[i], zones[i], pk[i]; p = p.mean(1, keepdims=True) if mono else p; g = nat[i] / ref[i]; g = min(g, 1) if z.get('rel') else min(max(g, .4), 1.6) * bal[i]; g *= .5 / .7
+            rows[i] = [z['lo'], z['hi'], z['lv'], z['hv'], z['root'], round(z.get('tune', 0), 1), round(g, 4), at, at + len(p), at + z['ls'] if z.get('le') else 0, at + z['le'] if z.get('le') else 0, z['ri'], z['rn'], z.get('choke', 0), 1 if drum else 0] + ([fi, z.get('rel', 0)] if many or z.get('rel') else [])
+            buf += [(p * (.7 / a)).astype(np.float32), gap]; at += len(p) + len(gap)
+        size += encode(np.concatenate(buf), f'{OUT}/i/{id}/{fi}.opus' if many else f'{OUT}/i/{id}.opus', kb); durs.append(round(at / SR, 1))
+    meta = dict(id=id, name=name, cat=cat, src=src, file='' if many else f'i/{id}.opus', size=size, dur=round(sum(durs), 1), ch=1 if mono else 2, zones=rows, params=dict(a=rule.get('a', 1), r=rule.get('r', 250), **rule.get('params', {})), drum=int(drum), **(dict(parts=durs) if many else {}))
+    os.makedirs(f'{CACHE}/meta', exist_ok=True); json.dump(meta, open(f'{CACHE}/meta/i-{id}.json', 'w'), ensure_ascii=False); lv = len({z['li'] for z in own}); print(f'{id:14} {len(rows):4} zones {lv}v x{max(z["rn"] for z in own)} {meta["dur"]:6.1f}s {size / 1e6:5.2f}MB {len(files_)}f {"mono" if mono else "stereo"} {log}', flush=True)
+RICH = ('vcsl', 'vsco', 'emily', 'growly', 'dbass', 'rhodes')
+def enrich(rule):
+    """Recorded instruments keep every dynamic layer and take the collection offers, and close to every note"""
+    if '(?P<' in rule.get('rx', '') or rule['src'] not in RICH: return rule
+    return {**rule, 'step': min(rule.get('step', 3), 2), 'vels': 5, 'rr': 4, 'maxlen': rule.get('maxlen', 5) * 1.4}
 def build(id):
     if id in KITS: return build_kit(id)
     name, cat, rule = INST[id]
-    if 'rx' in rule: src, zs = by_name(rule); fetch = lambda ps: get(src, ps)
+    rule = enrich(rule); rel = []
+    if '(?P<' in rule.get('rx', ''): src, zs = by_rx(rule); fetch = lambda ps: get(src, ps)
+    elif 'rx' in rule: src, zs = by_name(rule); fetch = lambda ps: get(src, ps)
     else: src, zs, fetch = by_sfz(rule)
     if not zs: raise RuntimeError('no samples matched')
-    zs, keep = thin(zs, rule); paths = fetch([z['file'] for z in zs]); raw = pmap(load, paths); parts = []; dev = []
-    for z, x in zip(zs, raw):
-        x = trim(x[z.get('off', 0):]); p = pitch(x)
-        if p is not None: dev.append((p - z['root'], z['file'].split('/')[-1]))
-        z['ls'] = z['le'] = 0; ml = rule.get('maxlen', 5)
+    if rule.get('rel'):
+        rel = [z for z in (by_rx if '(?P<' in rule['rel'] else by_name)({**rule, 'rx': rule['rel']})[1] if z['rr'] < 90]
+        if rel: t = sorted({z['vel'] for z in rel}); rel = [z for z in rel if z['vel'] == t[len(t) // 2]]
+    if any(z.get('hi', z['root']) != z['root'] for z in zs) or 'iowa' in src:
+        # chromatic runs: one file holds several consecutive notes
+        fs = list(dict.fromkeys(z['file'] for z in zs)); loc = dict(zip(fs, fetch(fs))); at = {z['file']: list(range(z['root'], z['hi'] + 1)) for z in zs}; clean = lambda f: rumble(load(loc[f]), 440 * 2 ** ((at[f][0] - 69) / 12) * .75); cutf = lambda f: {at[f][0]: clean(f)} if len(at[f]) == 1 else split_run(clean(f), at[f]); notes = dict(zip(fs, pmap(cutf, fs))); lost = [f'{f.split("/")[-1]}:{len(notes[f])}/{len(at[f])}' for f in fs if len(notes[f]) < len(at[f])]
+        if lost: print('   partial', id, lost[:12], flush=True)
+        zs = [{**z, 'root': r, 'x': x, 'fret': None if z.get('fret') is None else r - rule['open'][z['s']]} for z in zs for r, x in notes[z['file']].items() if len(x) > .15 * SR]
+    if rule.get('open'):
+        # the same note on several strings: the lowest position first, the next one as an alternate take
+        by = {}
+        for z in sorted((z for z in zs if z['fret'] is not None and z['fret'] >= 0), key=lambda z: (z['rr'], z['fret'])): by.setdefault((z['root'], z['vel']), []).append(z)
+        zs = [{**z, 'rr': i} for q in by.values() for i, z in enumerate(q) if i == 0 or z['fret'] - q[0]['fret'] <= rule.get('alt', 0)]
+    zs, keep = thin(zs, rule); need = [z for z in zs if 'x' not in z] + rel; ps = fetch([z['file'] for z in need])
+    for z, x in zip(need, pmap(load, ps)): z['x'] = x
+    parts = []; dev = []; ml = rule.get('maxlen', 5)
+    def shape(z):
+        x = z.pop('x'); x = trim(x[z.get('off', 0):], tail_db=-50 if 'iowa' in src else -62); p = pitch(x)
+        z['ls'] = z['le'] = 0; z['pk'] = float(np.abs(x).max()) + 1e-9
         if rule.get('loop'): x, z['ls'], z['le'] = make_loop(x, rule.get('xf', .25), ml)
-        if not z['le']: x = fade(x[:int(ml * (1.25 - .5 * (z['root'] - 24) / 84) * SR)].copy(), min(1.2, len(x) / SR * .35)) if len(x) > ml * .7 * SR else fade(x, .02)
+        if not z['le']: L = int(ml * (1.45 - .95 * min(max((z['root'] - 24) / 84, 0), 1)) * SR); x = fade(x[:L].copy(), min(1.5, L / SR * .4)) if len(x) > L else fade(x, .02)
+        if rule.get('room') and not z['le']: x = room(x, rule['room'])
+        elif rule.get('room'):
+            # the loop is re-made from the wet signal, so the reverberation continues through it
+            a, b = z['ls'], z['le']; k = b - a; y = room(np.concatenate([x[:b]] + [x[a:b]] * (1 + int(.8 * SR) // k)), rule['room']); q = b + k * (int(.8 * SR) // k); y = y[:q + 64].copy(); y[q:q + 64] = y[q - k:q - k + 64]; x = y; z['ls'], z['le'] = q - k, q
+        return x, p
+    for z, (x, p) in zip(zs, pmap(shape, zs)):
+        if p is not None and 'iowa' in src and .7 < abs(p - z['root']) < 2.5: q = round(p - z['root']); z['tune'] -= 100 * q; p -= q
+        if p is not None: dev.append((p - z['root'], z['file'].split('/')[-1]))
         parts.append(x)
     # octave conventions differ between libraries: correct by measured pitch
     o = [round(d / 12) for d, _ in dev]; oc = rule['oct'] if 'oct' in rule else max(set(o), key=o.count) if o else 0; near = [d - 12 * oc for d, _ in dev if abs(d - 12 * oc) < .8]; cents = round(float(np.median(near)) * 100, 1) if near else 0
@@ -247,13 +301,20 @@ def build(id):
     keep = [k + 12 * oc for k in keep]
     for z in zs:
         i = keep.index(z['root']); z['lo'] = 0 if i == 0 else (keep[i - 1] + z['root']) // 2 + 1; z['hi'] = 127 if i == len(keep) - 1 else (z['root'] + keep[i + 1]) // 2
-        z['lv'] = round(127 * z['li'] / z['ln']) + (z['li'] > 0); z['hv'] = round(127 * (z['li'] + 1) / z['ln'])
+        z['lv'] = cut(z['li'], z['ln']) + (z['li'] > 0); z['hv'] = cut(z['li'] + 1, z['ln'])
+    if rel:
+        rk = sorted({z['root'] for z in rel}); st = max(1, rule.get('step', 3) - 1); rk = [r for i, r in enumerate(rk) if i % st == 0 or i == len(rk) - 1]; by = {r: [z for z in rel if z['root'] == r] for r in rk}
+        for r in rk:
+            i = rk.index(r); q = sorted(by[r], key=lambda z: z['rr'])[:rule.get('rr', 1)]
+            for n, z in enumerate(q):
+                x = trim(z.pop('x'), -40, -46); x = fade(x[:int(.6 * SR)].copy(), .2); z.update(root=r + 12 * oc, lo=0 if i == 0 else (rk[i - 1] + r) // 2 + 1 + 12 * oc, hi=127 if i == len(rk) - 1 else (r + rk[i + 1]) // 2 + 12 * oc, lv=0, hv=127, li=0, ln=1, ri=n, rn=len(q), ls=0, le=0, rel=1, pk=float(np.abs(x).max()) + 1e-9); zs.append(z); parts.append(x)
     layout(parts, zs, rule, id, name, cat, src, log=f'keys {keep[0]}-{keep[-1]} oct{oc:+d} {cents:+.0f}c match {len(near)}/{len(zs)}' + (f' ODD {bad[:4]}' if bad else ''))
 CHOKE = {42: 1, 44: 1, 46: 1}
 # percussion every kit must answer to; kits recorded without it borrow these takes
 AUX = {39: ST + r'Claps/Clap_', 54: ST + r'Tambourine 1/Tamb1_Hit', 56: ST + r'Cowbells/Cowbell1_Hit', 64: MB + r'Conga/Tumba_Hit', 70: ST + r'Shaker, Small/.*ShakerHighFaster_Down', 37: MB + r'Snare Drum, Modern 3/Snare4_rimshot', 45: MB + r'Tom 2/Stick/TomL_HitS'}
 def build_kit(id):
-    name, src, rule, keys = KITS[id]; mics = rule.get('mics') or {'': 1}; parts, zones, miss = [], [], []; plan = []; fs = files(src)
+    if KITS[id][2].get('ranked'): return build_ranked(id)
+    name, src, rule, keys = KITS[id]; rule = {**rule, 'vels': 8, 'rr': 4} if rule['vels'] > 1 else rule; mics = rule.get('mics') or {'': 1}; parts, zones, miss = [], [], []; plan = []; fs = files(src)
     for k, (rx, opt) in sorted(keys.items()):
         hits = {}
         for m, g in mics.items():
@@ -271,7 +332,11 @@ def build_kit(id):
         n = max(len(raw[f]) for f, _ in fl); x = np.zeros((n, 2), np.float32)
         for f, g in fl: x[:len(raw[f])] += raw[f] * g
         x = trim(x, -46, -54); ml = 3.2 if k in (49, 51, 52, 53, 55, 57) else 2.2 if k in (46, 35) else 1.4; cut = len(x) > ml * SR; x = fade(x[:int(ml * SR)].copy(), ml * .6 if cut else .01); parts.append(x)
-        zones.append(dict(k=k, lo=k, hi=k, root=k, lv=round(127 * vi / vn) + (vi > 0), hv=round(127 * (vi + 1) / vn), li=vi, ln=vn, ri=ri, rn=rn, choke=CHOKE.get(k, 0)))
+        zones.append(dict(k=k, lo=k, hi=k, root=k, lv=cut(vi, vn) + (vi > 0), hv=cut(vi + 1, vn), li=vi, ln=vn, ri=ri, rn=rn, choke=CHOKE.get(k, 0)))
+    borrow(parts, zones)
+    miss = [k for k in miss if k not in AUX]
+    layout(parts, zones, {'a': .5, 'r': 400, 'natural': bool(rule.get('mics')), **{k: v for k, v in rule.items() if k in ('kb', 'natural')}}, id, name, 'ערכות תופים', src, True, f'keys {len({z["k"] for z in zones})}' + (f' MISSING {miss}' if miss else ''))
+def borrow(parts, zones):
     top = max(np.abs(p).max() for p in parts); have = {z['k'] for z in zones}
     for k, rx in AUX.items():
         if k in have: continue
@@ -281,8 +346,25 @@ def build_kit(id):
         fs2 = sorted(by[sorted(by)[len(by) // 2]])[:2]
         for ri, p in enumerate(get('vcsl', fs2)):
             x = trim(load(p), -46, -54); x = fade(x[:int(1.4 * SR)].copy(), .01); parts.append(x * (.55 * top / np.abs(x).max())); zones.append(dict(k=k, lo=k, hi=k, root=k, lv=0, hv=127, li=0, ln=1, ri=ri, rn=len(fs2), choke=0))
-    miss = [k for k in miss if k not in AUX]
-    layout(parts, zones, {'a': .5, 'r': 400}, id, name, 'ערכות תופים', src, True, f'keys {len({z["k"] for z in zones})}' + (f' MISSING {miss}' if miss else ''))
+def build_ranked(id):
+    """Kits whose files are numbered hits without a stated velocity: hits are ordered by their measured level and dealt into layers and takes."""
+    name, src, rule, keys = KITS[id]; fs = files(src); parts, zones = [], []; V, R = rule['vels'], rule['rr']
+    for k, (rx, main) in sorted(keys.items()):
+        g = {}
+        for f in fs:
+            m = re.search(rf'Samples/(?:{rx})/(\d+)-({rx})-(\w+)\.flac$', f)
+            if m: g.setdefault((m[2], int(m[1])), {})[m[3]] = f
+        g = {h: d for h, d in g.items() if main in d}; hs = list(g); lv = pmap(lambda p: float(np.sqrt((load(p, True)[:SR // 4] ** 2).mean())), get(src, [g[h][main] for h in hs])); hs = [h for _, h in sorted(zip(lv, hs)) if _ > 0]
+        v = min(V, max(1, len(hs) // 2)); r = min(R, len(hs) // v)
+        pick = [(vi, ri, hs[min(len(hs) - 1, int((vi + (ri + .5) / r) / v * len(hs)))]) for vi in range(v) for ri in range(r)]
+        def mix(h):
+            q = [(m, w) for m, w in rule['mics'].items() if m in g[h]]; xs = [load(p, True) for p in get(src, [g[h][m] for m, _ in q])]; x = np.zeros((max(map(len, xs)), 2), np.float32)
+            for y, (_, (a, b)) in zip(xs, q): x[:len(y)] += y * np.array([[a, b]], np.float32)
+            return x
+        for (vi, ri, h), x in zip(pick, pmap(mix, [h for *_, h in pick])):
+            x = trim(x, -40, -54); ml = 4 if k in (49, 51, 52, 53, 57, 59) else 2.2 if k in (46, 36, 35) else 1.6; long = len(x) > ml * SR; x = fade(x[:int(ml * SR)].copy(), ml * .6 if long else .01); parts.append(x)
+            zones.append(dict(k=k, lo=k, hi=k, root=k, lv=cut(vi, v) + (vi > 0), hv=cut(vi + 1, v), li=vi, ln=v, ri=ri, rn=r, choke=CHOKE.get(k, 0)))
+    borrow(parts, zones); layout(parts, zones, {'a': .5, 'r': 400, 'natural': 1, **rule}, id, name, 'ערכות תופים', src, True, f'keys {len({z["k"] for z in zones})}')
 if __name__ == '__main__':
     for i in sys.argv[1:] or [*INST, *KITS]:
         try: build(i)

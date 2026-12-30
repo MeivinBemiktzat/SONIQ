@@ -1,8 +1,8 @@
 //! C-ABI surface used by the AudioWorklet (real-time) and the background worker (offline).
 pub mod dsp; pub mod engine; pub mod fx; pub mod inst; pub mod offline; pub mod params;
-use engine::*; use inst::Buf; use std::rc::Rc;
+use engine::*; use inst::{Buf, Pcm, Take}; use std::rc::Rc;
 
-pub struct Host { pub e: Engine, scratch: Vec<f64>, out: Vec<f32>, bytes: Vec<u8>, io: Vec<f32>, load: Option<(u32, Buf)> }
+pub struct Host { pub e: Engine, scratch: Vec<f64>, out: Vec<f32>, bytes: Vec<u8>, io: Vec<f32>, load: Option<(u32, Buf)>, load16: Option<(u32, Pcm)>, pcm: std::collections::HashMap<u32, Rc<Pcm>> }
 static mut H: Option<Host> = None;
 #[allow(static_mut_refs)]
 fn h() -> &'static mut Host { unsafe { H.as_mut().expect("init") } }
@@ -11,7 +11,7 @@ fn ret(v: Vec<f32>) -> usize { h().out = v; h().out.len() }
 
 macro_rules! api { ($($(#[$m:meta])* fn $n:ident($($a:ident:$t:ty),*) $(-> $r:ty)? $b:block)*) => { $($(#[$m])* #[no_mangle] pub extern "C" fn $n($($a:$t),*) $(-> $r)? $b)* } }
 api! {
-    fn init(sr: f32) { unsafe { H = Some(Host { e: Engine::new(sr), scratch: vec![0.0; 4096], out: vec![], bytes: vec![], io: vec![0.0; 128 * 4], load: None }); } }
+    fn init(sr: f32) { unsafe { H = Some(Host { e: Engine::new(sr), scratch: vec![0.0; 4096], out: vec![], bytes: vec![], io: vec![0.0; 128 * 4], load: None, load16: None, pcm: Default::default() }); } }
     fn scratch(n: usize) -> *mut f64 { let s = &mut h().scratch; if s.len() < n { s.resize(n, 0.0); } s.as_mut_ptr() }
     fn out_ptr() -> *const f32 { h().out.as_ptr() }
     fn bytes_ptr() -> *const u8 { h().bytes.as_ptr() }
@@ -21,7 +21,10 @@ api! {
     fn buf_begin(id: u32, n: usize, ch: u32, sr: f32) { h().load = Some((id, Buf { l: Vec::with_capacity(n), r: Vec::with_capacity(if ch > 1 { n } else { 0 }), sr })); }
     fn buf_chunk(ch: u32, n: usize) -> *mut f32 { let b = &mut h().load.as_mut().unwrap().1; let v = if ch == 0 { &mut b.l } else { &mut b.r }; let s = v.len(); v.resize(s + n, 0.0); unsafe { v.as_mut_ptr().add(s) } }
     fn buf_end() { if let Some((id, b)) = h().load.take() { h().e.bufs.insert(id, Rc::new(b)); } }
-    fn buf_free(id: u32) { h().e.bufs.remove(&id); }
+    fn pcm_begin(id: u32, n: usize, ch: u32, sr: f32) { h().load16 = Some((id, Pcm { l: Vec::with_capacity(n), r: Vec::with_capacity(if ch > 1 { n } else { 0 }), sr })); }
+    fn pcm_chunk(ch: u32, n: usize) -> *mut i16 { let b = &mut h().load16.as_mut().unwrap().1; let v = if ch == 0 { &mut b.l } else { &mut b.r }; let s = v.len(); v.resize(s + n, 0); unsafe { v.as_mut_ptr().add(s) } }
+    fn pcm_end() { if let Some((id, b)) = h().load16.take() { h().pcm.insert(id, Rc::new(b)); } }
+    fn buf_free(id: u32) { h().e.bufs.remove(&id); h().pcm.remove(&id); }
     fn buf_len(id: u32) -> usize { h().e.bufs.get(&id).map_or(0, |b| b.l.len()) }
     fn buf_ptr(id: u32, ch: u32) -> *const f32 { h().e.bufs.get(&id).map_or(std::ptr::null(), |b| if ch == 0 { b.l.as_ptr() } else { b.right().as_ptr() }) }
     fn buf_stereo(id: u32) -> u32 { h().e.bufs.get(&id).map_or(0, |b| !b.r.is_empty() as u32) }
@@ -37,8 +40,8 @@ api! {
     fn track_inst(id: u32, kind: i32) { let e = &mut h().e; let sr = e.sr; let k = e.ink.get(kind.max(0) as usize).map(|k| (k.id, k.params.iter().map(|p| p.def).collect::<Vec<_>>())); if let (Some(t), Some((k, d))) = (e.tr(id), k) { if t.ik != kind { t.ik = kind; t.inst = inst::make(k, sr); t.ip = d; } } }
     fn inst_params(id: u32, n: usize) { let a = arr(n); if let Some(t) = h().e.tr(id) { for (d, s) in t.ip.iter_mut().zip(a) { *d = *s as f32; } } }
     fn inst_sample(id: u32, buf: u32) { let e = &mut h().e; let b = e.bufs.get(&buf).cloned(); if let Some(i) = e.tr(id).and_then(|t| t.inst.as_mut()) { i.sample(b); } }
-    fn inst_add_sample(id: u32, buf: u32) { let e = &mut h().e; let b = e.bufs.get(&buf).cloned().unwrap_or_else(|| Rc::new(Buf { l: vec![], r: vec![], sr: 48000.0 })); if let Some(i) = e.tr(id).and_then(|t| t.inst.as_mut()) { i.add_sample(b); } }
-    fn inst_zones(id: u32, n: usize) { let a = arr(n * 16).to_vec(); if let Some(i) = h().e.tr(id).and_then(|t| t.inst.as_mut()) { i.zones(&a); } }
+    fn inst_part(id: u32, i: usize, buf: u32) { let b = match (h().pcm.get(&buf), h().e.bufs.get(&buf)) { (Some(b), _) => Take::I(b.clone()), (_, Some(b)) => Take::F(b.clone()), _ => Take::None }; if let Some(t) = h().e.tr(id).and_then(|t| t.inst.as_mut()) { t.part(i, b); } }
+    fn inst_zones(id: u32, n: usize) { let a = arr(n * inst::ZONE).to_vec(); if let Some(i) = h().e.tr(id).and_then(|t| t.inst.as_mut()) { i.zones(&a); } }
     fn live_note(id: u32, n: i32, v: f32) { if let Some(t) = h().e.tr(id) { let p = t.ip.clone(); if let Some(i) = &mut t.inst { if v > 0.0 { i.on(n, v, &p) } else { i.off(n) } t_wake(t); } } }
     fn fx_sync(id: u32, n: usize) { let a = arr(n * 4).to_vec(); h().e.fx_sync(id, &a); }
     fn fx_params(id: u32, uid: u32, n: usize) { let a = arr(n); if let Some(s) = h().e.tr(id).and_then(|t| t.fx.iter_mut().find(|s| s.uid == uid)) { for (d, s) in s.tgt.iter_mut().zip(a) { *d = *s as f32; } } }
