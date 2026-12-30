@@ -8,9 +8,19 @@ def main():
     # loudness match, measured through the engine with app/test/levels.mjs
     lv = m(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'levels.json'))
     for i in ins: i['params']['gain'] = lv.get(i['id'], -3)
+    # the more recorded layers, the more the player's touch decides the level; differences between single notes are halved
+    for i in ins:
+        n = len({z[2] for z in i['zones'] if len(z) < 17 or not z[16]})
+        if i['drum'] or n < 3: continue
+        i['params']['dyn'] = 92 if n > 3 else 82; b = .5 / .7
+        for z in i['zones']:
+            if len(z) < 17 or not z[16]: z[6] = round(b * (z[6] / b) ** .5, 4)
     sn = sorted((m(p) for p in glob.glob(f'{CACHE}/meta/s-*.json')), key=lambda s: s['ord']); gr = m(f'{CACHE}/meta/grooves.json')
     used = {x['src'] for x in ins} | {x['src'] for x in sn} | {'groove'}
     src = {k: dict(name=v[0], author=v[1], license=v[2], url=v[3]) for k, v in SOURCES.items() if k in used}
+    # tags in the metadata are sometimes cut short: keep only whole words
+    for s in sn:
+        if s['src'] == 'freesound': w = s['en'].split(); s['en'] = ' '.join(x for x in w if len(x) > 2 and x != 'anal' and not any(y != x and y.startswith(x) for y in w))
     snd = [[s['id'], s['name'], s['en'], s['cat'], s['sub'], s['src'], s['dur'], s['loop'], s['bpm'], s['key']] for s in sn]
     json.dump(dict(v=1, sources=src, instruments=ins, sounds=snd, grooves=gr), open(f'{OUT}/index.json', 'w'), ensure_ascii=False, separators=(',', ':'))
     keep = {x['file'] for x in ins if not x.get('parts')} | {f'i/{x["id"]}/{k}.opus' for x in ins for k in range(len(x.get('parts', [])))} | {f's/{s["id"][:1]}/{s["id"]}.opus' for s in sn}; stray = [f for f in glob.glob(f'{OUT}/[is]/**/*.opus', recursive=True) if os.path.relpath(f, OUT) not in keep]

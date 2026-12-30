@@ -289,7 +289,10 @@ def build(id):
             a, b = z['ls'], z['le']; k = b - a; y = room(np.concatenate([x[:b]] + [x[a:b]] * (1 + int(.8 * SR) // k)), rule['room']); q = b + k * (int(.8 * SR) // k); y = y[:q + 64].copy(); y[q:q + 64] = y[q - k:q - k + 64]; x = y; z['ls'], z['le'] = q - k, q
         return x, p
     for z, (x, p) in zip(zs, pmap(shape, zs)):
-        if p is not None and 'iowa' in src and .7 < abs(p - z['root']) < 2.5: q = round(p - z['root']); z['tune'] -= 100 * q; p -= q
+        if p is not None and rule.get('retune'):   # plucked tongues are tuned by hand: correct each one by its measured pitch
+            q = p - z['root'] - 12 * round((p - z['root']) / 12)
+            if abs(q) < 2.6: z['tune'] -= 100 * q; p -= q
+        elif p is not None and 'iowa' in src and z.get('hi', 0) != z['root'] and .7 < abs(p - z['root']) < 2.5: q = round(p - z['root']); z['tune'] -= 100 * q; p -= q
         if p is not None: dev.append((p - z['root'], z['file'].split('/')[-1]))
         parts.append(x)
     # octave conventions differ between libraries: correct by measured pitch
@@ -320,7 +323,7 @@ def build_kit(id):
         for m, g in mics.items():
             q = re.compile('.*' + rx.replace('{m}', m) if src in ('sfx',) else rx.replace('{m}', m), re.I)
             for f in fs:
-                if q.match(f) and re.search(r'\.(wav|flac)$', f, re.I) and not re.search(r'roll|flam|muted|scrape|bow', f.split('/')[-1], re.I): hits.setdefault(tags(f.split('/')[-1]) if rule['vels'] > 1 else (0, 0), []).append((f, g))
+                if q.match(f) and re.search(r'\.(wav|flac)$', f, re.I) and not re.search(r'roll|flam|muted|scrape|(?<!ride_)bow', f.split('/')[-1], re.I): hits.setdefault(tags(f.split('/')[-1]) if rule['vels'] > 1 else (0, 0), []).append((f, g))
         if not hits: miss.append(k); continue
         vs = sorted({v for v, _ in hits}); n = rule['vels']
         if len(vs) > n: vs = [vs[round((i + 1) * (len(vs) - 1) / n)] for i in range(n)]
@@ -331,7 +334,7 @@ def build_kit(id):
     for k, vi, vn, ri, rn, fl in plan:
         n = max(len(raw[f]) for f, _ in fl); x = np.zeros((n, 2), np.float32)
         for f, g in fl: x[:len(raw[f])] += raw[f] * g
-        x = trim(x, -46, -54); ml = 3.2 if k in (49, 51, 52, 53, 55, 57) else 2.2 if k in (46, 35) else 1.4; cut = len(x) > ml * SR; x = fade(x[:int(ml * SR)].copy(), ml * .6 if cut else .01); parts.append(x)
+        x = trim(x, -46, -54); ml = 3.2 if k in (49, 51, 52, 53, 55, 57) else 2.2 if k in (46, 35) else 1.4; long = len(x) > ml * SR; x = fade(x[:int(ml * SR)].copy(), ml * .6 if long else .01); parts.append(x)
         zones.append(dict(k=k, lo=k, hi=k, root=k, lv=cut(vi, vn) + (vi > 0), hv=cut(vi + 1, vn), li=vi, ln=vn, ri=ri, rn=rn, choke=CHOKE.get(k, 0)))
     borrow(parts, zones)
     miss = [k for k in miss if k not in AUX]
