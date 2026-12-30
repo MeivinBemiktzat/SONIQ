@@ -128,7 +128,8 @@ jobs:
           exit 1
         env: { V: '${{ steps.v.outputs.version }}' }
   release-unix:
-    if: needs.release.outputs.new
+    # one system without a free build machine must not hold back the other
+    if: always() && needs.release.outputs.new
     needs: [release, unix]
     runs-on: ubuntu-latest
     permissions: { contents: write }

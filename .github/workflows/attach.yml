@@ -1,0 +1,20 @@
+# Adds the tested Linux and macOS packages of a finished build to a published release, without building again.
+name: attach
+on:
+  workflow_dispatch:
+    inputs:
+      run: { description: Number of the build run, type: string, required: true }
+      tag: { description: Release tag, type: string, required: true }
+permissions: { contents: write, actions: read }
+jobs:
+  attach:
+    runs-on: ubuntu-latest
+    env: { GH_TOKEN: '${{ github.token }}', RUN: '${{ inputs.run }}', TAG: '${{ inputs.tag }}' }
+    steps:
+      - name: the packages must come from the commit of the release
+        run: |
+          a=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN" --jq .head_sha); b=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)
+          echo "$a $b"; test "$a" = "$b"
+      - uses: actions/download-artifact@v4
+        with: { pattern: SONIQ-*, path: dl, merge-multiple: true, run-id: '${{ inputs.run }}', github-token: '${{ github.token }}' }
+      - run: ls -l dl && gh release upload "$TAG" dl/* --clobber --repo "$GITHUB_REPOSITORY"
